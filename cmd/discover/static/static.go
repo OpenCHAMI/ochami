@@ -446,55 +446,55 @@ See ochami-discover(1) for more details.`,
 			}
 
 			// Send EthernetInterface requests
+			// In V2 mode, RedfishEndpoints create EthernetInterfaces but
+			// only carry the first IP per interface. Send EthernetInterfaces
+			// separately as well so that all IP addresses (including
+			// additional networks like admin_ipv6) are registered in SMD.
 			var (
 				ifaceErrors []error
 				ifaceErrs   []error
 			)
-			// Get discovery version value (err handled in cmd.Args).
-			// Send EthernetInterfaces to SMD if discoverVersion is 1.
-			if discoveryVersion == discover.DiscoveryMethodV1 {
-				if overwrite {
-					ifaceErrs = upsertOnConflict(rt.Logger, ifaces,
-						func(iface smd.EthernetInterface) string {
-							return fmt.Sprintf("ethernet interface with MAC address %s", iface.MACAddress)
-						},
-						func(iface smd.EthernetInterface) client.Result[client.HTTPEnvelope] {
-							results := smdClient.PostEthernetInterfaces(cmd.Context(), []smd.EthernetInterface{iface}, rt.Token)
-							if len(results) != 1 {
-								return client.Result[client.HTTPEnvelope]{Err: cli.Errorf(cli.CodeGeneric, "posting ethernet interface returned %d results, want one", len(results))}
-							}
-							return results[0]
-						},
-						func(iface smd.EthernetInterface) client.Result[client.HTTPEnvelope] {
-							results := smdClient.PatchEthernetInterfaces(cmd.Context(), []smd.EthernetInterface{iface}, rt.Token)
-							if len(results) != 1 {
-								return client.Result[client.HTTPEnvelope]{Err: cli.Errorf(cli.CodeGeneric, "updating ethernet interface returned %d results, want one", len(results))}
-							}
-							return results[0]
-						})
-					for _, err := range ifaceErrs {
-						rt.Logger.Error().Err(err).Msg("failed to add or update ethernet interface in SMD")
-						ifaceErrors = append(ifaceErrors, err)
-					}
-				} else {
-					// --overwrite was not passed, perform regular POST.
-					ifaceErrs = smdClient.PostEthernetInterfaces(cmd.Context(), ifaces, rt.Token).Errors()
-					for _, err := range ifaceErrs {
-						if err != nil {
-							if errors.Is(err, context.Canceled) {
-								// Reported once for the whole command by CombineItemErrors.
-								ifaceErrors = append(ifaceErrors, err)
-								continue
-							}
-							var errMsg string
-							if errors.Is(err, client.UnsuccessfulHTTPError) {
-								errMsg = "SMD ethernet interface request yielded unsuccessful HTTP response"
-							} else {
-								errMsg = "failed to add ethernet interface to SMD"
-							}
-							rt.Logger.Error().Err(err).Msg(errMsg)
-							ifaceErrors = append(ifaceErrors, err)
+			if overwrite {
+				ifaceErrs = upsertOnConflict(rt.Logger, ifaces,
+					func(iface smd.EthernetInterface) string {
+						return fmt.Sprintf("ethernet interface with MAC address %s", iface.MACAddress)
+					},
+					func(iface smd.EthernetInterface) client.Result[client.HTTPEnvelope] {
+						results := smdClient.PostEthernetInterfaces(cmd.Context(), []smd.EthernetInterface{iface}, rt.Token)
+						if len(results) != 1 {
+							return client.Result[client.HTTPEnvelope]{Err: cli.Errorf(cli.CodeGeneric, "posting ethernet interface returned %d results, want one", len(results))}
 						}
+						return results[0]
+					},
+					func(iface smd.EthernetInterface) client.Result[client.HTTPEnvelope] {
+						results := smdClient.PatchEthernetInterfaces(cmd.Context(), []smd.EthernetInterface{iface}, rt.Token)
+						if len(results) != 1 {
+							return client.Result[client.HTTPEnvelope]{Err: cli.Errorf(cli.CodeGeneric, "updating ethernet interface returned %d results, want one", len(results))}
+						}
+						return results[0]
+					})
+				for _, err := range ifaceErrs {
+					rt.Logger.Error().Err(err).Msg("failed to add or update ethernet interface in SMD")
+					ifaceErrors = append(ifaceErrors, err)
+				}
+			} else {
+				// --overwrite was not passed, perform regular POST.
+				ifaceErrs = smdClient.PostEthernetInterfaces(cmd.Context(), ifaces, rt.Token).Errors()
+				for _, err := range ifaceErrs {
+					if err != nil {
+						if errors.Is(err, context.Canceled) {
+							// Reported once for the whole command by CombineItemErrors.
+							ifaceErrors = append(ifaceErrors, err)
+							continue
+						}
+						var errMsg string
+						if errors.Is(err, client.UnsuccessfulHTTPError) {
+							errMsg = "SMD ethernet interface request yielded unsuccessful HTTP response"
+						} else {
+							errMsg = "failed to add ethernet interface to SMD"
+						}
+						rt.Logger.Error().Err(err).Msg(errMsg)
+						ifaceErrors = append(ifaceErrors, err)
 					}
 				}
 			}
