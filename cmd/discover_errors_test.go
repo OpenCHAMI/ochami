@@ -457,10 +457,9 @@ func TestDiscoverStatic_RejectsInvalidIDs(t *testing.T) {
 }
 
 // TestDiscoverStatic_IfaceIDsCheckedOnlyWhenSent verifies that an interface is
-// checked by the ID adapted from its MAC address. Both V1 and V2 send
-// EthernetInterfaces (V2 also sends them inside redfish endpoints, then
-// follows up with a separate EthernetInterface request to preserve multi-IP
-// interfaces). Both versions therefore reject invalid interface IDs.
+// checked by the ID adapted from its MAC address, and only with discovery
+// version 1, which sends interfaces separately. Version 2 sends them inside
+// redfish endpoints and does not use that ID, so it does not reject the payload.
 func TestDiscoverStatic_IfaceIDsCheckedOnlyWhenSent(t *testing.T) {
 	t.Parallel()
 
@@ -474,9 +473,8 @@ func TestDiscoverStatic_IfaceIDsCheckedOnlyWhenSent(t *testing.T) {
 		{name: "v1 overwrite with blank adapted ID", mac: "::", args: []string{"--overwrite", "--discovery-version", "1"}, wantCode: cli.CodeUsage, wantMsg: "ethernet interface ID cannot be blank"},
 		{name: "v1 overwrite with path-like ID", mac: "a/b", args: []string{"--overwrite", "--discovery-version", "1"}, wantCode: cli.CodeUsage, wantMsg: `ethernet interface ID "a/b" is not a single path segment`},
 		{name: "v1 without overwrite", mac: "::", args: []string{"--discovery-version", "1"}, wantCode: cli.CodeUsage, wantMsg: "ethernet interface ID cannot be blank"},
-		{name: "v2 overwrite", mac: "::", args: []string{"--overwrite", "--discovery-version", "2"}, wantCode: cli.CodeUsage, wantMsg: "ethernet interface ID cannot be blank"},
-		{name: "v2 without overwrite", mac: "::", args: []string{"--discovery-version", "2"}, wantCode: cli.CodeUsage, wantMsg: "ethernet interface ID cannot be blank"},
-		{name: "v2 overwrite with path-like ID", mac: "a/b", args: []string{"--overwrite", "--discovery-version", "2"}, wantCode: cli.CodeUsage, wantMsg: `ethernet interface ID "a/b" is not a single path segment`},
+		{name: "v2 overwrite", mac: "::", args: []string{"--overwrite", "--discovery-version", "2"}, wantCode: cli.CodeSuccess},
+		{name: "v2 without overwrite", mac: "::", args: []string{"--discovery-version", "2"}, wantCode: cli.CodeSuccess},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -516,6 +514,11 @@ func TestDiscoverStatic_IfaceIDsCheckedOnlyWhenSent(t *testing.T) {
 			}
 			if len(requests) == 0 {
 				t.Error("no requests sent, want discovery to proceed")
+			}
+			for _, req := range requests {
+				if strings.Contains(req, "EthernetInterfaces") {
+					t.Errorf("request %q sent an interface separately", req)
+				}
 			}
 		})
 	}
