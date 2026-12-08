@@ -177,9 +177,20 @@ node's BMC which corresponds to each RedfishEndpoint created.
 The *--discovery-version* sets which discovery method to use when running the
 *static* subcommand. If the version is set to 1, an additional request is made
 to create the EthernetInterfaces separately in SMD. If set to 2 (the default),
-the EthernetInterfaces are created with the first discovery request.
-This flag is only for backward compatibility with earlier versions of SMD and
-may be deprecated in a later version of ochami.
+the EthernetInterfaces are created with the first discovery request and then
+updated with the complete address list from the static payload. This preserves
+multiple addresses and network labels on an interface. This flag is only for
+backward compatibility with earlier versions of SMD and may be deprecated in a
+later version of ochami.
+
+Version 2 first PATCHes the EthernetInterface that SMD creates while processing
+the RedfishEndpoint. If that interface does not exist (HTTP 404), it falls back
+to creating it. The static payload's complete address list replaces the
+interface's existing address mappings. The RedfishEndpoint and EthernetInterface
+requests are separate, so a request failure after the RedfishEndpoint succeeds
+can temporarily leave only the first interface address in SMD. Rerun static
+discovery with *--overwrite* to repair it.
+
 This command accepts the following options:
 
 *-d, --data* (_data_ | @_path_ | @-)

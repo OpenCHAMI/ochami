@@ -20,7 +20,7 @@ const (
 var (
 	DiscoveryVersionHelp = map[int]string{
 		int(DiscoveryMethodV1): "Discovery with additional request to add EthernetInterfaces",
-		int(DiscoveryMethodV2): "Discovery without request to add EthernetInterfaces",
+		int(DiscoveryMethodV2): "Discovery that enriches SMD-created EthernetInterfaces with their complete IP address list",
 	}
 )
 
