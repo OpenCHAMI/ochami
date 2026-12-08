@@ -456,11 +456,11 @@ func TestDiscoverStatic_RejectsInvalidIDs(t *testing.T) {
 	}
 }
 
-// TestDiscoverStatic_IfaceIDsCheckedOnlyWhenSent verifies that an interface is
-// checked by the ID adapted from its MAC address, and only with discovery
-// version 1, which sends interfaces separately. Version 2 sends them inside
-// redfish endpoints and does not use that ID, so it does not reject the payload.
-func TestDiscoverStatic_IfaceIDsCheckedOnlyWhenSent(t *testing.T) {
+// TestDiscoverStatic_IfaceIDsChecked verifies that an interface is checked by
+// the ID adapted from its MAC address. V1 POSTs and V2 PATCHes
+// EthernetInterfaces — both need valid IDs in the URL path, so both versions
+// reject invalid interface IDs before sending any request.
+func TestDiscoverStatic_IfaceIDsChecked(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -473,8 +473,9 @@ func TestDiscoverStatic_IfaceIDsCheckedOnlyWhenSent(t *testing.T) {
 		{name: "v1 overwrite with blank adapted ID", mac: "::", args: []string{"--overwrite", "--discovery-version", "1"}, wantCode: cli.CodeUsage, wantMsg: "ethernet interface ID cannot be blank"},
 		{name: "v1 overwrite with path-like ID", mac: "a/b", args: []string{"--overwrite", "--discovery-version", "1"}, wantCode: cli.CodeUsage, wantMsg: `ethernet interface ID "a/b" is not a single path segment`},
 		{name: "v1 without overwrite", mac: "::", args: []string{"--discovery-version", "1"}, wantCode: cli.CodeUsage, wantMsg: "ethernet interface ID cannot be blank"},
-		{name: "v2 overwrite", mac: "::", args: []string{"--overwrite", "--discovery-version", "2"}, wantCode: cli.CodeSuccess},
-		{name: "v2 without overwrite", mac: "::", args: []string{"--discovery-version", "2"}, wantCode: cli.CodeSuccess},
+		{name: "v2 overwrite", mac: "::", args: []string{"--overwrite", "--discovery-version", "2"}, wantCode: cli.CodeUsage, wantMsg: "ethernet interface ID cannot be blank"},
+		{name: "v2 without overwrite", mac: "::", args: []string{"--discovery-version", "2"}, wantCode: cli.CodeUsage, wantMsg: "ethernet interface ID cannot be blank"},
+		{name: "v2 overwrite with path-like ID", mac: "a/b", args: []string{"--overwrite", "--discovery-version", "2"}, wantCode: cli.CodeUsage, wantMsg: `ethernet interface ID "a/b" is not a single path segment`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -515,11 +516,120 @@ func TestDiscoverStatic_IfaceIDsCheckedOnlyWhenSent(t *testing.T) {
 			if len(requests) == 0 {
 				t.Error("no requests sent, want discovery to proceed")
 			}
-			for _, req := range requests {
-				if strings.Contains(req, "EthernetInterfaces") {
-					t.Errorf("request %q sent an interface separately", req)
-				}
+		})
+	}
+}
+
+// TestDiscoverStatic_RejectsDuplicateInterfaceIDs verifies that duplicate
+// normalized EthernetInterface IDs in the payload fail with CodeUsage before
+// any request is sent.
+func TestDiscoverStatic_RejectsDuplicateInterfaceIDs(t *testing.T) {
+	t.Parallel()
+
+	// Add a second interface with the same MAC as the first.
+	dupPayload := strings.Replace(discoveryPayload,
+		`"interfaces": [
+        {"mac_addr": "de:ad:be:ee:ee:f1", "ip_addrs": [{"name": "internal", "ip_addr": "172.16.0.1"}]}
+      ]`,
+		`"interfaces": [
+        {"mac_addr": "de:ad:be:ee:ee:f1", "ip_addrs": [{"name": "internal", "ip_addr": "172.16.0.1"}]},
+        {"mac_addr": "de:ad:be:ee:ee:f1", "ip_addrs": [{"name": "external", "ip_addr": "10.0.0.1"}]}
+      ]`,
+		1)
+
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "v2", args: []string{"--discovery-version", "2"}},
+		{name: "v1", args: []string{"--discovery-version", "1"}},
+		{name: "v2 overwrite", args: []string{"--discovery-version", "2", "--overwrite"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			requests.Store(0)
+			args := append([]string{"discover", "static", "-d", dupPayload, "--ignore-config", "--uri", srv.URL, "--token", "t"}, tc.args...)
+			res := runOchamiWithRuntime(t, args...)
+			if res.exitCode != cli.CodeUsage {
+				t.Errorf("exit code = %d, want %d (%s)", res.exitCode, cli.CodeUsage, cli.CodeName(cli.CodeUsage))
+			}
+			if res.err == nil || !strings.Contains(res.err.Error(), "duplicate ethernet interface ID") {
+				t.Errorf("error = %v, want it to contain 'duplicate ethernet interface ID'", res.err)
+			}
+			if n := requests.Load(); n != 0 {
+				t.Errorf("requests = %d, want 0", n)
 			}
 		})
+	}
+}
+
+// TestDiscoverStatic_V2PatchError verifies that V2 surfaces a non-404 PATCH
+// failure on EthernetInterfaces as the CodeHTTP aggregate.
+func TestDiscoverStatic_V2PatchError(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "EthernetInterfaces") && r.Method == http.MethodPatch {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+
+	res := runOchamiWithRuntime(t, "discover", "static", "-d", discoveryPayload,
+		"--discovery-version", "2",
+		"--ignore-config", "--uri", srv.URL, "--token", "t")
+	if res.err == nil {
+		t.Fatal("expected an error, got nil")
+	}
+	if res.exitCode != cli.CodeHTTP {
+		t.Errorf("exit code = %d, want %d (%s)", res.exitCode, cli.CodeHTTP, cli.CodeName(cli.CodeHTTP))
+	}
+}
+
+// TestDiscoverStatic_V2PatchFallbackPostError verifies that V2 surfaces a POST
+// failure when the PATCH-first returns 404 and the POST fallback also fails.
+func TestDiscoverStatic_V2PatchFallbackPostError(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "EthernetInterfaces") {
+			switch r.Method {
+			case http.MethodPatch:
+				w.WriteHeader(http.StatusNotFound)
+				w.Write([]byte(`{"detail":"not found"}`))
+				return
+			case http.MethodPost:
+				http.Error(w, "boom", http.StatusInternalServerError)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+
+	res := runOchamiWithRuntime(t, "discover", "static", "-d", discoveryPayload,
+		"--discovery-version", "2",
+		"--ignore-config", "--uri", srv.URL, "--token", "t")
+	if res.err == nil {
+		t.Fatal("expected an error, got nil")
+	}
+	if res.exitCode != cli.CodeHTTP {
+		t.Errorf("exit code = %d, want %d (%s)", res.exitCode, cli.CodeHTTP, cli.CodeName(cli.CodeHTTP))
 	}
 }

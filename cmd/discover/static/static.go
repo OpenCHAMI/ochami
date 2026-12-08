@@ -99,8 +99,18 @@ func checkIDs(comps smd.ComponentSlice, rfes smd.RedfishEndpointSliceV2, ifaces 
 		}
 	}
 	ifaceIDs := make([]string, 0, len(ifaces))
-	for _, iface := range ifaces {
-		ifaceIDs = append(ifaceIDs, iface.EffectiveID())
+	seen := make(map[string]int, len(ifaces))
+	for i, iface := range ifaces {
+		id := iface.EffectiveID()
+		if first, duplicate := seen[id]; duplicate {
+			return cli.Errorf(
+				cli.CodeUsage,
+				"invalid payload: duplicate ethernet interface ID %q (items %d and %d)",
+				id, first+1, i+1,
+			)
+		}
+		seen[id] = i
+		ifaceIDs = append(ifaceIDs, id)
 	}
 
 	for _, selection := range []struct {
@@ -121,22 +131,99 @@ func checkIDs(comps smd.ComponentSlice, rfes smd.RedfishEndpointSliceV2, ifaces 
 	return nil
 }
 
-func upsertOnConflict[T any](logger zerolog.Logger, items []T, describe func(T) string, create, update func(T) client.Result[client.HTTPEnvelope]) []error {
-	var errs []error
-	for _, item := range items {
+// upsertOnConflictResults creates each item and updates it only when creation
+// reports a conflict. It preserves one result for each input item.
+func upsertOnConflictResults[T any](logger zerolog.Logger, items []T, describe func(T) string, create, update func(T) client.Result[client.HTTPEnvelope]) client.BatchResult[client.HTTPEnvelope] {
+	results := make(client.BatchResult[client.HTTPEnvelope], len(items))
+	for i, item := range items {
 		result := create(item)
-		if result.Err == nil {
-			continue
-		}
-		if errors.Is(result.Err, client.UnsuccessfulHTTPError) && result.Value.StatusCode == 409 {
+		if result.Err != nil && errors.Is(result.Err, client.UnsuccessfulHTTPError) && result.Value.StatusCode == 409 {
 			logger.Info().Msgf("%s exists, attempting to update it", describe(item))
 			result = update(item)
+		}
+		results[i] = result
+	}
+	return results
+}
+
+// upsertOnConflict creates each item and updates conflicting items, returning
+// only the resulting errors.
+func upsertOnConflict[T any](logger zerolog.Logger, items []T, describe func(T) string, create, update func(T) client.Result[client.HTTPEnvelope]) []error {
+	return upsertOnConflictResults(logger, items, describe, create, update).Errors()
+}
+
+// patchOrPostOnNotFound updates objects which are expected to already exist.
+// A 404 means the server did not create the object, so create it as a
+// compatibility fallback. If another actor creates it between those requests,
+// retry the update after the POST conflict.
+func patchOrPostOnNotFound[T any](logger zerolog.Logger, items []T, describe func(T) string, patch, post func(T) client.Result[client.HTTPEnvelope]) []error {
+	var errs []error
+	for _, item := range items {
+		result := patch(item)
+		if result.Err != nil && errors.Is(result.Err, client.UnsuccessfulHTTPError) && result.Value.StatusCode == 404 {
+			logger.Info().Msgf("%s was not created by redfish discovery, attempting to add it", describe(item))
+			result = post(item)
+			if result.Err != nil && errors.Is(result.Err, client.UnsuccessfulHTTPError) && result.Value.StatusCode == 409 {
+				logger.Info().Msgf("%s was created concurrently, attempting to update it", describe(item))
+				result = patch(item)
+			}
 		}
 		if result.Err != nil {
 			errs = append(errs, result.Err)
 		}
 	}
 	return errs
+}
+
+// interfacesForSuccessfulRFEs returns the complete static-discovery interface
+// records for Systems belonging to RedfishEndpoint requests that succeeded.
+// V2 SMD discovery creates these records from the abbreviated System payload;
+// the returned full records are then used to restore every IP/network mapping.
+//
+// Two maps distinguish why an interface is skipped:
+//   - embedded: the interface's MAC appears in at least one RFE's Systems,
+//     regardless of that RFE's outcome.
+//   - eligible: the interface's MAC belongs to an RFE that succeeded.
+//
+// An interface absent from embedded is warned about (bad payload); one that is
+// embedded but not eligible is logged at debug (its RFE failed).
+func interfacesForSuccessfulRFEs(logger zerolog.Logger, rfes []smd.RedfishEndpointV2, results client.BatchResult[client.HTTPEnvelope], ifaces []smd.EthernetInterface) []smd.EthernetInterface {
+	embedded := make(map[string]struct{})
+	eligible := make(map[string]struct{})
+
+	for i, rfe := range rfes {
+		succeeded := i < len(results) && results[i].Err == nil
+
+		for _, system := range rfe.Systems {
+			for _, rfeIface := range system.EthernetInterfaces {
+				id := smd.EthernetInterface{MACAddress: rfeIface.MAC}.EffectiveID()
+				embedded[id] = struct{}{}
+				if succeeded {
+					eligible[id] = struct{}{}
+				}
+			}
+		}
+	}
+
+	selected := make([]smd.EthernetInterface, 0, len(eligible))
+	seen := make(map[string]struct{})
+	for _, iface := range ifaces {
+		id := iface.EffectiveID()
+		if _, ok := embedded[id]; !ok {
+			logger.Warn().Msgf("ethernet interface %s is not embedded in any V2 RedfishEndpoint system and will not be updated", id)
+			continue
+		}
+		if _, ok := eligible[id]; !ok {
+			logger.Debug().Msgf("ethernet interface %s belongs to a RedfishEndpoint request that failed and will not be updated", id)
+			continue
+		}
+		if _, duplicate := seen[id]; duplicate {
+			continue
+		}
+		seen[id] = struct{}{}
+		selected = append(selected, iface)
+	}
+	return selected
 }
 
 func NewCmd() *cobra.Command {
@@ -327,13 +414,10 @@ See ochami-discover(1) for more details.`,
 			// add to those groups.
 			groupList := buildGroupList(rt.Logger, nodesCommon)
 
-			// Reject the whole payload before sending any request.
-			// Interfaces are only sent separately for discovery version 1.
-			var ifacesToCheck []smd.EthernetInterface
-			if discoveryVersion == discover.DiscoveryMethodV1 {
-				ifacesToCheck = ifaces
-			}
-			if err := checkIDs(comps, rfes, ifacesToCheck, groupList, overwrite); err != nil {
+			// Reject the whole payload before sending any request. Both
+			// discovery versions address EthernetInterfaces by their derived ID:
+			// V1 creates them and V2 enriches SMD-created records with PATCH.
+			if err := checkIDs(comps, rfes, ifaces, groupList, overwrite); err != nil {
 				return err
 			}
 
@@ -388,8 +472,8 @@ See ochami-discover(1) for more details.`,
 
 			// Send RedfishEndpoint requests
 			var (
-				rfeErrors []error
-				rfeErrs   []error
+				rfeErrors  []error
+				rfeResults client.BatchResult[client.HTTPEnvelope]
 			)
 			if overwrite {
 				// SMD's RedfishEndpoint API for PUT behaves more like
@@ -397,7 +481,7 @@ See ochami-discover(1) for more details.`,
 				// _first_ before PUTting. This means that, to get
 				// normal PUT behavior, we have to first try to POST,
 				// then, if 409 is returned, try to PUT.
-				rfeErrs = upsertOnConflict(rt.Logger, rfes.RedfishEndpoints,
+				rfeResults = upsertOnConflictResults(rt.Logger, rfes.RedfishEndpoints,
 					func(rfe smd.RedfishEndpointV2) string {
 						return fmt.Sprintf("redfish endpoint %s", rfe.ID)
 					},
@@ -415,14 +499,14 @@ See ochami-discover(1) for more details.`,
 						}
 						return results[0]
 					})
-				for _, err := range rfeErrs {
+				for _, err := range rfeResults.Errors() {
 					rt.Logger.Error().Err(err).Msg("failed to add or update redfish endpoint in SMD")
 					rfeErrors = append(rfeErrors, err)
 				}
 			} else {
 				// --overwrite was not passed, perform regular POST.
-				rfeErrs = smdClient.PostRedfishEndpointsV2(cmd.Context(), rfes, rt.Token).Errors()
-				for _, err := range rfeErrs {
+				rfeResults = smdClient.PostRedfishEndpointsV2(cmd.Context(), rfes, rt.Token)
+				for _, err := range rfeResults.Errors() {
 					if err != nil {
 						if errors.Is(err, context.Canceled) {
 							// Reported once for the whole command by CombineItemErrors.
@@ -445,13 +529,14 @@ See ochami-discover(1) for more details.`,
 				}
 			}
 
-			// Send EthernetInterface requests
+			// Send EthernetInterface requests. V1 creates records explicitly.
+			// V2 has SMD create records while it processes RedfishEndpoints,
+			// then PATCHes the complete IP/network list that the abbreviated
+			// Redfish payload cannot carry.
 			var (
 				ifaceErrors []error
 				ifaceErrs   []error
 			)
-			// Get discovery version value (err handled in cmd.Args).
-			// Send EthernetInterfaces to SMD if discoverVersion is 1.
 			if discoveryVersion == discover.DiscoveryMethodV1 {
 				if overwrite {
 					ifaceErrs = upsertOnConflict(rt.Logger, ifaces,
@@ -477,7 +562,6 @@ See ochami-discover(1) for more details.`,
 						ifaceErrors = append(ifaceErrors, err)
 					}
 				} else {
-					// --overwrite was not passed, perform regular POST.
 					ifaceErrs = smdClient.PostEthernetInterfaces(cmd.Context(), ifaces, rt.Token).Errors()
 					for _, err := range ifaceErrs {
 						if err != nil {
@@ -496,6 +580,30 @@ See ochami-discover(1) for more details.`,
 							ifaceErrors = append(ifaceErrors, err)
 						}
 					}
+				}
+			} else {
+				v2Ifaces := interfacesForSuccessfulRFEs(rt.Logger, rfes.RedfishEndpoints, rfeResults, ifaces)
+				ifaceErrs = patchOrPostOnNotFound(rt.Logger, v2Ifaces,
+					func(iface smd.EthernetInterface) string {
+						return fmt.Sprintf("ethernet interface with MAC address %s", iface.MACAddress)
+					},
+					func(iface smd.EthernetInterface) client.Result[client.HTTPEnvelope] {
+						results := smdClient.PatchEthernetInterfaces(cmd.Context(), []smd.EthernetInterface{iface}, rt.Token)
+						if len(results) != 1 {
+							return client.Result[client.HTTPEnvelope]{Err: cli.Errorf(cli.CodeGeneric, "updating ethernet interface returned %d results, want one", len(results))}
+						}
+						return results[0]
+					},
+					func(iface smd.EthernetInterface) client.Result[client.HTTPEnvelope] {
+						results := smdClient.PostEthernetInterfaces(cmd.Context(), []smd.EthernetInterface{iface}, rt.Token)
+						if len(results) != 1 {
+							return client.Result[client.HTTPEnvelope]{Err: cli.Errorf(cli.CodeGeneric, "posting ethernet interface returned %d results, want one", len(results))}
+						}
+						return results[0]
+					})
+				for _, err := range ifaceErrs {
+					rt.Logger.Error().Err(err).Msg("failed to add or update ethernet interface in SMD")
+					ifaceErrors = append(ifaceErrors, err)
 				}
 			}
 
