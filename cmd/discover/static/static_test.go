@@ -16,6 +16,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/openchami/schemas/schemas"
 	"github.com/rs/zerolog"
 
 	"github.com/spf13/cobra"
@@ -60,6 +61,111 @@ func TestUpsertOnConflict(t *testing.T) {
 	}
 	if len(errs) != 2 || !errors.Is(errs[0], wantUpdateErr) || !errors.Is(errs[1], client.UnsuccessfulHTTPError) {
 		t.Errorf("errors = %v, want update and create errors", errs)
+	}
+}
+
+// unsuccessfulResult constructs a client result for an unsuccessful HTTP status.
+func unsuccessfulResult(status int) client.Result[client.HTTPEnvelope] {
+	return client.Result[client.HTTPEnvelope]{
+		Value: client.HTTPEnvelope{StatusCode: status},
+		Err:   fmt.Errorf("%w: status %d", client.UnsuccessfulHTTPError, status),
+	}
+}
+
+// TestPatchOrPostOnNotFound verifies the update-first enrichment sequence,
+// 404-only create fallback, and a final update after a concurrent-create conflict.
+func TestPatchOrPostOnNotFound(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		patches     []client.Result[client.HTTPEnvelope]
+		posts       []client.Result[client.HTTPEnvelope]
+		wantPatches int
+		wantPosts   int
+		wantErrs    int
+	}{
+		{
+			name:        "patch succeeds",
+			patches:     []client.Result[client.HTTPEnvelope]{{Value: client.HTTPEnvelope{StatusCode: http.StatusOK}}},
+			wantPatches: 1,
+		},
+		{
+			name:        "not found posts compatibility record",
+			patches:     []client.Result[client.HTTPEnvelope]{unsuccessfulResult(http.StatusNotFound)},
+			posts:       []client.Result[client.HTTPEnvelope]{{Value: client.HTTPEnvelope{StatusCode: http.StatusCreated}}},
+			wantPatches: 1,
+			wantPosts:   1,
+		},
+		{
+			name:        "post conflict retries patch",
+			patches:     []client.Result[client.HTTPEnvelope]{unsuccessfulResult(http.StatusNotFound), {Value: client.HTTPEnvelope{StatusCode: http.StatusOK}}},
+			posts:       []client.Result[client.HTTPEnvelope]{unsuccessfulResult(http.StatusConflict)},
+			wantPatches: 2,
+			wantPosts:   1,
+		},
+		{
+			name:        "other patch failure is returned",
+			patches:     []client.Result[client.HTTPEnvelope]{unsuccessfulResult(http.StatusInternalServerError)},
+			wantPatches: 1,
+			wantErrs:    1,
+		},
+		{
+			name:        "post failure is returned",
+			patches:     []client.Result[client.HTTPEnvelope]{unsuccessfulResult(http.StatusNotFound)},
+			posts:       []client.Result[client.HTTPEnvelope]{unsuccessfulResult(http.StatusBadGateway)},
+			wantPatches: 1,
+			wantPosts:   1,
+			wantErrs:    1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			patchCalls, postCalls := 0, 0
+			errs := patchOrPostOnNotFound(zerolog.Nop(), []string{"interface"},
+				func(item string) string { return item },
+				func(string) client.Result[client.HTTPEnvelope] {
+					result := tc.patches[patchCalls]
+					patchCalls++
+					return result
+				},
+				func(string) client.Result[client.HTTPEnvelope] {
+					result := tc.posts[postCalls]
+					postCalls++
+					return result
+				})
+			if patchCalls != tc.wantPatches || postCalls != tc.wantPosts {
+				t.Errorf("calls = patch %d, post %d; want patch %d, post %d", patchCalls, postCalls, tc.wantPatches, tc.wantPosts)
+			}
+			if len(errs) != tc.wantErrs {
+				t.Errorf("errors = %v, want %d errors", errs, tc.wantErrs)
+			}
+		})
+	}
+}
+
+// TestInterfacesForSuccessfulRFEs verifies only interfaces belonging to
+// RedfishEndpoints that completed successfully are selected for enrichment.
+func TestInterfacesForSuccessfulRFEs(t *testing.T) {
+	t.Parallel()
+
+	rfes := []smd.RedfishEndpointV2{
+		{Systems: []smd.System{{EthernetInterfaces: []schemas.EthernetInterface{{MAC: "de:ad:be:ef:00:00"}}}}},
+		{Systems: []smd.System{{EthernetInterfaces: []schemas.EthernetInterface{{MAC: "de:ad:be:ef:00:01"}}}}},
+	}
+	results := client.BatchResult[client.HTTPEnvelope]{
+		{Value: client.HTTPEnvelope{StatusCode: http.StatusCreated}},
+		unsuccessfulResult(http.StatusInternalServerError),
+	}
+	ifaces := []smd.EthernetInterface{
+		{MACAddress: "de:ad:be:ef:00:00"},
+		{MACAddress: "de:ad:be:ef:00:01"},
+	}
+
+	got := interfacesForSuccessfulRFEs(rfes, results, ifaces)
+	if len(got) != 1 || got[0].MACAddress != "de:ad:be:ef:00:00" {
+		t.Errorf("interfacesForSuccessfulRFEs() = %v, want only first interface", got)
 	}
 }
 

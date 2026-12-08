@@ -13,6 +13,8 @@ package cmd
 // each command instance. Error-arm cases live in discover_errors_test.go.
 
 import (
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -42,6 +44,92 @@ const discoveryPayload = `{
     }
   ]
 }`
+
+const discoveryDualStackPayload = `{
+  "bmcs": [
+    {"xname": "x1000c1s7b0", "mac": "de:ca:fc:0f:ee:ee", "ip": "172.16.0.101"}
+  ],
+  "nodes": [
+    {
+      "name": "node01",
+      "nid": 1,
+      "xname": "x1000c1s7b0n0",
+      "bmc": "x1000c1s7b0",
+      "groups": ["compute"],
+      "interfaces": [
+        {"mac_addr": "de:ad:be:ee:ee:f1", "ip_addrs": [
+          {"name": "management", "ip_addr": "172.16.0.1"},
+          {"name": "admin_ipv6", "ip_addr": "fd00::1"}
+        ]}
+      ]
+    }
+  ]
+}`
+
+type v2InterfaceRecorder struct {
+	mu           sync.Mutex
+	rfePosts     int
+	rfePuts      int
+	ifacePatches int
+	ifacePosts   int
+	ifaceBodies  [][]byte
+	ifacePaths   []string
+}
+
+// v2InterfaceServer emulates the relevant state transitions in SMD: successful
+// RFE requests create the interface, which ochami must enrich with PATCH.
+func v2InterfaceServer(t *testing.T, rec *v2InterfaceRecorder, rfePostStatus int, patchStatuses, postStatuses []int) *httptest.Server {
+	t.Helper()
+	patchIndex, postIndex := 0, 0
+	status := func(w http.ResponseWriter, code int) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_, _ = w.Write([]byte(`[]`))
+	}
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "RedfishEndpoints"):
+			rec.mu.Lock()
+			if r.Method == http.MethodPost {
+				rec.rfePosts++
+			} else if r.Method == http.MethodPut {
+				rec.rfePuts++
+			}
+			rec.mu.Unlock()
+			if r.Method == http.MethodPost {
+				status(w, rfePostStatus)
+				return
+			}
+			status(w, http.StatusOK)
+		case strings.Contains(r.URL.Path, "EthernetInterfaces"):
+			body, _ := io.ReadAll(r.Body)
+			rec.mu.Lock()
+			if r.Method == http.MethodPatch {
+				rec.ifacePatches++
+				rec.ifaceBodies = append(rec.ifaceBodies, body)
+				rec.ifacePaths = append(rec.ifacePaths, r.URL.Path)
+				code := http.StatusInternalServerError
+				if patchIndex < len(patchStatuses) {
+					code = patchStatuses[patchIndex]
+				}
+				patchIndex++
+				rec.mu.Unlock()
+				status(w, code)
+				return
+			}
+			rec.ifacePosts++
+			code := http.StatusInternalServerError
+			if postIndex < len(postStatuses) {
+				code = postStatuses[postIndex]
+			}
+			postIndex++
+			rec.mu.Unlock()
+			status(w, code)
+		default:
+			status(w, http.StatusCreated)
+		}
+	}))
+}
 
 // TestDiscoverStatic_Success verifies "discover static -d <payload>" populates SMD,
 // issuing POST requests for the discovered structures, and exits successfully
@@ -92,17 +180,17 @@ func TestDiscoverStatic_Overwrite(t *testing.T) {
 }
 
 // TestDiscoverStatic_OverwriteFalse verifies that "discover static
-// --overwrite=false" only POSTs to SMD, as if --overwrite were omitted, instead
-// of overwriting existing data with PUT or PATCH requests.
+// --overwrite=false" does not select overwrite behavior. V2 still PATCHes
+// EthernetInterfaces to enrich the records SMD creates from RedfishEndpoints.
 func TestDiscoverStatic_OverwriteFalse(t *testing.T) {
 	t.Parallel()
 
 	var mu sync.Mutex
-	var overwrites []string
+	var puts []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPut || r.Method == http.MethodPatch {
+		if r.Method == http.MethodPut {
 			mu.Lock()
-			overwrites = append(overwrites, r.Method+" "+r.URL.Path)
+			puts = append(puts, r.Method+" "+r.URL.Path)
 			mu.Unlock()
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -116,8 +204,8 @@ func TestDiscoverStatic_OverwriteFalse(t *testing.T) {
 	if res.err != nil {
 		t.Fatalf("unexpected error: %v (exit %d)", res.err, res.exitCode)
 	}
-	if len(overwrites) != 0 {
-		t.Errorf("overwrite requests = %v, want none", overwrites)
+	if len(puts) != 0 {
+		t.Errorf("PUT requests = %v, want none", puts)
 	}
 	if strings.Contains(res.stdout, "overwriting any existing data") {
 		t.Errorf("output = %q, want no overwrite warning", res.stdout)
@@ -270,6 +358,156 @@ func TestDiscoverStatic_V1(t *testing.T) {
 	defer mu.Unlock()
 	if !sawIfacePost {
 		t.Error("expected an ethernet-interface POST for discovery-version v1, got none")
+	}
+}
+
+// TestDiscoverStatic_V2PatchesEthernetInterfaces verifies V2 enriches the
+// interface SMD creates from the RedfishEndpoint instead of POSTing a duplicate.
+func TestDiscoverStatic_V2PatchesEthernetInterfaces(t *testing.T) {
+	t.Parallel()
+
+	rec := &v2InterfaceRecorder{}
+	srv := v2InterfaceServer(t, rec, http.StatusCreated, []int{http.StatusOK}, nil)
+	defer srv.Close()
+
+	res := runOchamiWithRuntime(t, "discover", "static", "-d", discoveryDualStackPayload,
+		"--discovery-version", "2", "--ignore-config", "--uri", srv.URL, "--token", "t")
+	if res.err != nil {
+		t.Fatalf("unexpected error: %v (exit %d)", res.err, res.exitCode)
+	}
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if rec.rfePosts != 1 || rec.ifacePatches != 1 || rec.ifacePosts != 0 {
+		t.Fatalf("requests = RFE POST %d, interface PATCH %d, interface POST %d; want 1, 1, 0", rec.rfePosts, rec.ifacePatches, rec.ifacePosts)
+	}
+	wantPath := "/Inventory/EthernetInterfaces/" + strings.NewReplacer(":", "", "-", "", "_", "").Replace("de:ad:be:ee:ee:f1")
+	if len(rec.ifacePaths) != 1 || rec.ifacePaths[0] != wantPath {
+		t.Errorf("interface PATCH paths = %v, want [%q]", rec.ifacePaths, wantPath)
+	}
+	var payload struct {
+		IPAddresses []struct {
+			IPAddress string
+			Network   string
+		}
+	}
+	if err := json.Unmarshal(rec.ifaceBodies[0], &payload); err != nil {
+		t.Fatalf("unmarshal interface PATCH = %v", err)
+	}
+	if len(payload.IPAddresses) != 2 ||
+		payload.IPAddresses[0].IPAddress != "172.16.0.1" || payload.IPAddresses[0].Network != "management" ||
+		payload.IPAddresses[1].IPAddress != "fd00::1" || payload.IPAddresses[1].Network != "admin_ipv6" {
+		t.Errorf("PATCH IPAddresses = %+v, want management IPv4 and admin_ipv6 IPv6", payload.IPAddresses)
+	}
+}
+
+// TestDiscoverStatic_V2InterfaceCompatibilityFallback verifies V2 POSTs only
+// after an interface PATCH returns 404, and retries PATCH after a POST conflict.
+func TestDiscoverStatic_V2InterfaceCompatibilityFallback(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		patchStatuses []int
+		postStatuses  []int
+		wantPatches   int
+		wantPosts     int
+	}{
+		{
+			name:          "post on interface not found",
+			patchStatuses: []int{http.StatusNotFound},
+			postStatuses:  []int{http.StatusCreated},
+			wantPatches:   1,
+			wantPosts:     1,
+		},
+		{
+			name:          "retry patch when compatibility post races",
+			patchStatuses: []int{http.StatusNotFound, http.StatusOK},
+			postStatuses:  []int{http.StatusConflict},
+			wantPatches:   2,
+			wantPosts:     1,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &v2InterfaceRecorder{}
+			srv := v2InterfaceServer(t, rec, http.StatusCreated, tc.patchStatuses, tc.postStatuses)
+			defer srv.Close()
+
+			res := runOchamiWithRuntime(t, "discover", "static", "-d", discoveryDualStackPayload,
+				"--discovery-version", "2", "--ignore-config", "--uri", srv.URL, "--token", "t")
+			if res.err != nil {
+				t.Fatalf("unexpected error: %v (exit %d)", res.err, res.exitCode)
+			}
+			rec.mu.Lock()
+			defer rec.mu.Unlock()
+			if rec.ifacePatches != tc.wantPatches || rec.ifacePosts != tc.wantPosts {
+				t.Errorf("interface requests = PATCH %d, POST %d; want PATCH %d, POST %d", rec.ifacePatches, rec.ifacePosts, tc.wantPatches, tc.wantPosts)
+			}
+		})
+	}
+}
+
+// TestDiscoverStatic_V2DoesNotFallbackAfterOtherPatchFailure verifies V2 does
+// not POST an interface after a PATCH failure other than HTTP 404.
+func TestDiscoverStatic_V2DoesNotFallbackAfterOtherPatchFailure(t *testing.T) {
+	t.Parallel()
+
+	rec := &v2InterfaceRecorder{}
+	srv := v2InterfaceServer(t, rec, http.StatusCreated, []int{http.StatusInternalServerError}, nil)
+	defer srv.Close()
+
+	res := runOchamiWithRuntime(t, "discover", "static", "-d", discoveryDualStackPayload,
+		"--discovery-version", "2", "--ignore-config", "--uri", srv.URL, "--token", "t")
+	if res.err == nil {
+		t.Fatal("expected interface PATCH failure")
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if rec.ifacePatches != 1 || rec.ifacePosts != 0 {
+		t.Errorf("interface requests = PATCH %d, POST %d; want PATCH 1, POST 0", rec.ifacePatches, rec.ifacePosts)
+	}
+}
+
+// TestDiscoverStatic_V2SkipsInterfacesForFailedRFE verifies V2 does not alter
+// interfaces belonging to a RedfishEndpoint request that failed.
+func TestDiscoverStatic_V2SkipsInterfacesForFailedRFE(t *testing.T) {
+	t.Parallel()
+
+	rec := &v2InterfaceRecorder{}
+	srv := v2InterfaceServer(t, rec, http.StatusInternalServerError, nil, nil)
+	defer srv.Close()
+
+	res := runOchamiWithRuntime(t, "discover", "static", "-d", discoveryDualStackPayload,
+		"--discovery-version", "2", "--ignore-config", "--uri", srv.URL, "--token", "t")
+	if res.err == nil {
+		t.Fatal("expected redfish endpoint failure")
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if rec.ifacePatches != 0 || rec.ifacePosts != 0 {
+		t.Errorf("interface requests = PATCH %d, POST %d; want none after failed RFE", rec.ifacePatches, rec.ifacePosts)
+	}
+}
+
+// TestDiscoverStatic_V2OverwritePatchesEthernetInterfaces verifies V2 uses
+// PATCH for enrichment after its RedfishEndpoint overwrite fallback succeeds.
+func TestDiscoverStatic_V2OverwritePatchesEthernetInterfaces(t *testing.T) {
+	t.Parallel()
+
+	rec := &v2InterfaceRecorder{}
+	srv := v2InterfaceServer(t, rec, http.StatusConflict, []int{http.StatusOK}, nil)
+	defer srv.Close()
+
+	res := runOchamiWithRuntime(t, "discover", "static", "-d", discoveryDualStackPayload,
+		"--discovery-version", "2", "--overwrite", "--ignore-config", "--uri", srv.URL, "--token", "t")
+	if res.err != nil {
+		t.Fatalf("unexpected error: %v (exit %d)", res.err, res.exitCode)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if rec.rfePosts != 1 || rec.rfePuts != 1 || rec.ifacePatches != 1 || rec.ifacePosts != 0 {
+		t.Errorf("requests = RFE POST %d, RFE PUT %d, interface PATCH %d, interface POST %d; want 1, 1, 1, 0", rec.rfePosts, rec.rfePuts, rec.ifacePatches, rec.ifacePosts)
 	}
 }
 
