@@ -17,6 +17,18 @@ Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-09
+
+### Changed
+
+- Minimum Go version is now 1.27.4.
+
+### Security
+
+- Updated `github.com/gorilla/websocket` to fix
+  [GO-2026-6278](https://pkg.go.dev/vuln/GO-2026-6278), which affects the RCS
+  client.
+
 ## [0.11.0] - 2026-11-04
 
 ### Added
@@ -824,7 +836,8 @@ Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to
   `--insecure`), plus `--ignore-config`, `--log-format`, and `--log-level`.
 - Release builds and container images.
 
-[Unreleased]: https://github.com/OpenCHAMI/ochami/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/OpenCHAMI/ochami/compare/v0.11.1...HEAD
+[0.11.1]: https://github.com/OpenCHAMI/ochami/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/OpenCHAMI/ochami/compare/v0.10.4...v0.11.0
 [0.10.4]: https://github.com/OpenCHAMI/ochami/compare/v0.10.3...v0.10.4
 [0.10.3]: https://github.com/OpenCHAMI/ochami/compare/v0.10.2...v0.10.3
