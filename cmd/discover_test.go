@@ -13,6 +13,7 @@ package cmd
 // each command instance. Error-arm cases live in discover_errors_test.go.
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -131,6 +132,8 @@ type smdOverwriteRecorder struct {
 	rfePut     bool
 	ifacePatch bool
 	groupPatch bool
+	// memberPosts holds the IDs POSTed to a group's members endpoint.
+	memberPosts []string
 }
 
 // smdOverwriteServer returns an httptest.Server that emulates SMD's overwrite
@@ -173,6 +176,21 @@ func smdOverwriteServer(t *testing.T, rec *smdOverwriteRecorder) *httptest.Serve
 				rec.mu.Unlock()
 			}
 			w.Write([]byte(`[]`))
+		case strings.Contains(path, "groups") && strings.HasSuffix(path, "/members"):
+			// SMD's group PATCH ignores members, so they are added here.
+			if r.Method == http.MethodPost {
+				var m struct {
+					ID string `json:"id"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&m); err == nil {
+					rec.mu.Lock()
+					rec.memberPosts = append(rec.memberPosts, m.ID)
+					rec.mu.Unlock()
+				}
+				w.WriteHeader(http.StatusCreated)
+				return
+			}
+			w.Write([]byte(`{"ids":[]}`))
 		case strings.Contains(path, "groups"):
 			if r.Method == http.MethodPost {
 				w.WriteHeader(http.StatusConflict)
@@ -215,6 +233,10 @@ func TestDiscoverStatic_OverwriteFallback(t *testing.T) {
 	}
 	if !rec.groupPatch {
 		t.Error("expected a group PATCH fallback after 409, got none")
+	}
+	// The existing group has no members, so the node is added to it (#257).
+	if len(rec.memberPosts) != 1 {
+		t.Errorf("expected the node to be added to the existing group, got member POSTs %v", rec.memberPosts)
 	}
 }
 
