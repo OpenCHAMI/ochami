@@ -139,6 +139,50 @@ func upsertOnConflict[T any](logger zerolog.Logger, items []T, describe func(T) 
 	return errs
 }
 
+// updateGroup updates a group that already exists in SMD. SMD's group PATCH
+// changes only the description and tags and ignores members, so the members
+// of group that the group doesn't have yet are then added with the group
+// members API. Members the group already has, including ones not in group,
+// are left as they are.
+func updateGroup(ctx context.Context, smdClient *smd.SMDClient, group smd.Group, token string) client.Result[client.HTTPEnvelope] {
+	results := smdClient.PatchGroups(ctx, []smd.Group{group}, token)
+	if len(results) != 1 {
+		return client.Result[client.HTTPEnvelope]{Err: cli.Errorf(cli.CodeGeneric, "updating group returned %d results, want one", len(results))}
+	}
+	if results[0].Err != nil || len(group.Members.IDs) == 0 {
+		return results[0]
+	}
+
+	henv, err := smdClient.GetGroupMembers(ctx, group.Label, token)
+	if err != nil {
+		return client.Result[client.HTTPEnvelope]{Value: henv, Err: err}
+	}
+	var current smd.GroupMembers
+	if err := json.Unmarshal(henv.Body, &current); err != nil {
+		return client.Result[client.HTTPEnvelope]{Value: henv, Err: fmt.Errorf("failed to read members of group %s: %w", group.Label, err)}
+	}
+	var missing []string
+	for _, id := range group.Members.IDs {
+		if !slices.Contains(current.IDs, id) {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) == 0 {
+		return results[0]
+	}
+
+	memberResults, err := smdClient.PostGroupMembers(ctx, token, group.Label, missing...)
+	if err != nil {
+		return client.Result[client.HTTPEnvelope]{Err: err}
+	}
+	for _, r := range memberResults {
+		if r.Err != nil {
+			return r
+		}
+	}
+	return results[0]
+}
+
 func NewCmd() *cobra.Command {
 	discoveryVersion := discover.DiscoveryMethodV2
 
@@ -517,11 +561,7 @@ See ochami-discover(1) for more details.`,
 						return results[0]
 					},
 					func(group smd.Group) client.Result[client.HTTPEnvelope] {
-						results := smdClient.PatchGroups(cmd.Context(), []smd.Group{group}, rt.Token)
-						if len(results) != 1 {
-							return client.Result[client.HTTPEnvelope]{Err: cli.Errorf(cli.CodeGeneric, "updating group returned %d results, want one", len(results))}
-						}
-						return results[0]
+						return updateGroup(cmd.Context(), smdClient, group, rt.Token)
 					})
 				for _, err := range groupErrs {
 					rt.Logger.Error().Err(err).Msg("failed to add or update group in SMD")
