@@ -29,8 +29,8 @@ var (
 	userAgent = "ochami/" + version.Version
 
 	// TLS timeout configuration
-	tlsHandshakeTimeout   = 120 * time.Second
-	responseHeaderTimeout = 120 * time.Second
+	tlsHandshakeTimeout   = 121 * time.Second
+	responseHeaderTimeout = 121 * time.Second
 )
 
 // OchamiClient is an *http.Client that contains metadata for OpenCHAMI services
