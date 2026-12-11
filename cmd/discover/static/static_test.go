@@ -10,10 +10,16 @@ package static
 // detection).
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"sort"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/rs/zerolog"
@@ -205,6 +211,112 @@ func TestDeprecatedFormat_Detection(t *testing.T) {
 			got := discoverStaticDeprecatedFormat(cmd, zerolog.Nop(), tc.data)
 			if got != tc.want {
 				t.Errorf("discoverStaticDeprecatedFormat = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// fakeGroupSMD answers the group requests updateGroup sends: a PATCH of the
+// group, a GET of its members and a POST of each new member. It records each
+// request as "METHOD path body".
+type fakeGroupSMD struct {
+	mu       sync.Mutex
+	members  string // JSON body returned for the members GET
+	requests []string
+}
+
+func (f *fakeGroupSMD) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	f.requests = append(f.requests, strings.TrimSpace(r.Method+" "+r.URL.Path+" "+string(body)))
+	f.mu.Unlock()
+
+	switch {
+	case r.Method == http.MethodPatch:
+		w.WriteHeader(http.StatusNoContent)
+	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/members"):
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, f.members)
+	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/members"):
+		w.WriteHeader(http.StatusCreated)
+	default:
+		w.WriteHeader(http.StatusBadRequest)
+	}
+}
+
+func newGroup(label string, members ...string) smd.Group {
+	g := smd.Group{Label: label, Description: "The " + label + " group"}
+	g.Members.IDs = members
+	return g
+}
+
+// TestUpdateGroup_AddsMissingMembers verifies that updating an existing group
+// adds the members SMD's group PATCH ignores, and only the ones the group
+// doesn't have yet (issue #257).
+func TestUpdateGroup_AddsMissingMembers(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		group    smd.Group
+		members  string
+		wantPost []string
+	}{
+		{
+			name:     "empty group gets every member",
+			group:    newGroup("compute", "x1c0s0b0n0", "x1c0s0b0n1"),
+			members:  `{"ids":[]}`,
+			wantPost: []string{`{"id":"x1c0s0b0n0"}`, `{"id":"x1c0s0b0n1"}`},
+		},
+		{
+			name:     "existing members are not posted again",
+			group:    newGroup("compute", "x1c0s0b0n0", "x1c0s0b0n1"),
+			members:  `{"ids":["x1c0s0b0n0","x9c0s0b0n0"]}`,
+			wantPost: []string{`{"id":"x1c0s0b0n1"}`},
+		},
+		{
+			name:     "nothing to add",
+			group:    newGroup("compute", "x1c0s0b0n0"),
+			members:  `{"ids":["x1c0s0b0n0"]}`,
+			wantPost: nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			fake := &fakeGroupSMD{members: tt.members}
+			srv := httptest.NewServer(fake)
+			defer srv.Close()
+			sc, err := smd.NewClient(srv.URL)
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+
+			result := updateGroup(context.Background(), sc, tt.group, "")
+			if result.Err != nil {
+				t.Fatalf("updateGroup: %v", result.Err)
+			}
+
+			var posted []string
+			for _, req := range fake.requests {
+				if rest, ok := strings.CutPrefix(req, "POST "); ok {
+					if !strings.Contains(rest, "/groups/compute/members ") {
+						t.Errorf("member POST to unexpected path: %s", req)
+					}
+					posted = append(posted, rest[strings.Index(rest, " ")+1:])
+				}
+			}
+			slices.Sort(posted)
+			if strings.Join(posted, "|") != strings.Join(tt.wantPost, "|") {
+				t.Errorf("posted members %v, want %v (requests: %v)", posted, tt.wantPost, fake.requests)
+			}
+			if !strings.HasPrefix(fake.requests[0], "PATCH ") {
+				t.Errorf("first request %q, want the group PATCH", fake.requests[0])
 			}
 		})
 	}
