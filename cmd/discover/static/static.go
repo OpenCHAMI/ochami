@@ -517,15 +517,33 @@ See ochami-discover(1) for more details.`,
 						return results[0]
 					},
 					func(group smd.Group) client.Result[client.HTTPEnvelope] {
-						results := smdClient.PatchGroups(cmd.Context(), []smd.Group{group}, rt.Token)
+						results := smdClient.PatchGroupFields(cmd.Context(), []smd.GroupPatch{{Label: group.Label, Description: &group.Description, Tags: &group.Tags}}, rt.Token)
 						if len(results) != 1 {
 							return client.Result[client.HTTPEnvelope]{Err: cli.Errorf(cli.CodeGeneric, "updating group returned %d results, want one", len(results))}
 						}
 						return results[0]
 					})
+
 				for _, err := range groupErrs {
 					rt.Logger.Error().Err(err).Msg("failed to add or update group in SMD")
 					groupErrors = append(groupErrors, err)
+				}
+
+				// Update group members via PUT to /groups/<label>/members
+				// SMD does not support members in PATCH /groups/<label>
+				for _, group := range groupList {
+					if len(group.Members.IDs) == 0 {
+						continue
+					}
+					henv, err := smdClient.PutGroupMembers(cmd.Context(), rt.Token, group.Label, group.Members.IDs...)
+					if err != nil || henv.StatusCode >= 400 {
+						rt.Logger.Error().Err(err).
+							Str("group", group.Label).
+							Int("status", henv.StatusCode).
+							Msg("failed to set group members in SMD")
+						groupErrors = append(groupErrors, err)
+						continue
+					}
 				}
 			} else {
 				groupErrs = smdClient.PostGroups(cmd.Context(), groupList, rt.Token).Errors()
