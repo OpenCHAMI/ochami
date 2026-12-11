@@ -17,6 +17,25 @@ Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `discover static --discovery-version 2` enriches SMD-created
+  EthernetInterfaces with their complete IP address list via PATCH instead of
+  POSTing duplicates. If the interface does not exist (HTTP 404), a
+  compatibility POST creates it, with a retry on a concurrent-create conflict.
+
+### Changed
+
+- Adjust `discover static --discovery-version 2` to:
+  - validate derived EthernetInterface IDs before sending requests; invalid
+    interface MAC-derived IDs fail with a usage error.
+  - reject duplicate normalized EthernetInterface IDs before sending requests,
+    since one SMD EthernetInterface cannot safely represent two discovered node
+    interfaces.
+  - warn when an interface is not represented in any RedfishEndpoint System
+    and is therefore skipped during EthernetInterface address enrichment.
+- The man page documents that repairing partial state requires `--overwrite`.
+
 ## [0.11.1] - 2026-12-09
 
 ### Changed
