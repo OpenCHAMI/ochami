@@ -8,6 +8,20 @@
   "customManagers": [
     {
       "customType": "regex",
+      "description": "Update the pinned govulncheck source commit",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/govulncheck\\.yaml$/"
+      ],
+      "matchStrings": [
+        "go install golang\\.org/x/vuln/cmd/govulncheck@(?<currentDigest>[a-f0-9]{40})"
+      ],
+      "currentValueTemplate": "master",
+      "depNameTemplate": "golang/vuln",
+      "packageNameTemplate": "https://github.com/golang/vuln",
+      "datasourceTemplate": "git-refs"
+    },
+    {
+      "customType": "regex",
       "managerFilePatterns": [
         "/^Makefile$/",
         "/^\\.github/workflows/renovate\\.yml$/"
