@@ -36,6 +36,12 @@ Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to
     and is therefore skipped during EthernetInterface address enrichment.
 - The man page documents that repairing partial state requires `--overwrite`.
 
+### Fixed
+
+- `discover static --overwrite` now adds the nodes to a group that already
+  exists in SMD. SMD's group PATCH ignores members, so the members the group
+  doesn't have yet are added through the group members API.
+
 ## [0.11.1] - 2026-12-09
 
 ### Changed
