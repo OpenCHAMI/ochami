@@ -36,6 +36,7 @@ const (
 	SMDRelpathMemberships        = "/memberships"
 
 	SMDSubpathBulkNID = "BulkNID"
+	SMDSubpathMembers = "members"
 )
 
 // Component is a minimal subset of SMD's Component struct that contains only
@@ -143,13 +144,16 @@ type Manager struct {
 
 // Group represents the payload structure for SMD groups.
 type Group struct {
-	Label          string   `json:"label" yaml:"label"`
-	Description    string   `json:"description" yaml:"description"`
-	Tags           []string `json:"tags,omitempty" yaml:"tags,omitempty"`
-	ExclusiveGroup string   `json:"exclusiveGroup,omitempty" yaml:"exclusiveGroup,omitempty"`
-	Members        struct {
-		IDs []string `json:"ids,omitempty" yaml:"ids,omitempty"`
-	} `json:"members,omitempty" yaml:"members,omitempty"`
+	Label          string         `json:"label" yaml:"label"`
+	Description    string         `json:"description" yaml:"description"`
+	Tags           []string       `json:"tags,omitempty" yaml:"tags,omitempty"`
+	ExclusiveGroup string         `json:"exclusiveGroup,omitempty" yaml:"exclusiveGroup,omitempty"`
+	Members        GroupMemberIDs `json:"members,omitzero" yaml:"members,omitzero"`
+}
+
+// GroupMemberIDs represents the payload structure for SMD group member IDs.
+type GroupMemberIDs struct {
+	IDs []string `json:"ids,omitempty" yaml:"ids,omitempty"`
 }
 
 // GroupPatch represents the payload structure for updating some fields of an
@@ -854,9 +858,12 @@ func (sc *SMDClient) PatchEthernetInterfaces(ctx context.Context, eis []Ethernet
 
 // PatchGroups is a wrapper function around OchamiClient.PatchData that takes a
 // Group slice and a token, puts token in the request headers as an
-// authorization bearer, marshals each group as JSON and sets it as the request
-// body, then passes it to OchamiClient.PatchData using the group label in the
-// path.
+// authorization bearer, and for each group:
+//   - Sends PATCH /groups/<label> with description and tags (members excluded)
+//   - Sends PUT /groups/<label>/members with the member list if members are present
+//
+// The SMD API does not support members in the PATCH request body, so members
+// are managed separately via PUT to the /members endpoint.
 func (sc *SMDClient) PatchGroups(ctx context.Context, groups []Group, token string) client.BatchResult[client.HTTPEnvelope] {
 	headers := client.NewHTTPHeaders()
 	if token != "" {
@@ -870,6 +877,9 @@ func (sc *SMDClient) PatchGroups(ctx context.Context, groups []Group, token stri
 		if err != nil {
 			return client.HTTPEnvelope{}, fmt.Errorf("PatchGroups(): failed to join group path (%s) with group label (%s): %w", SMDRelpathGroups, group.Label, err)
 		}
+		// Save members and set to nil so PATCH doesn't include them
+		members := group.Members.IDs
+		group.Members = GroupMemberIDs{}
 		body, err := json.Marshal(group)
 		if err != nil {
 			return client.HTTPEnvelope{}, fmt.Errorf("PatchGroups(): failed to marshal Group: %w", err)
@@ -877,6 +887,25 @@ func (sc *SMDClient) PatchGroups(ctx context.Context, groups []Group, token stri
 		henv, err := sc.PatchData(ctx, groupPath, "", headers, body)
 		if err != nil {
 			return henv, fmt.Errorf("PatchGroups(): failed to PATCH group %s in SMD: %w", group.Label, err)
+		}
+		// If members were present, PUT them to /groups/<label>/members
+		if len(members) > 0 {
+			membersPath, err := url.JoinPath(groupPath, SMDSubpathMembers)
+			if err != nil {
+				return henv, fmt.Errorf("PatchGroups(): failed to join members path for group %s: %w", group.Label, err)
+			}
+			membersBody := GroupMembers{
+				Group: group.Label,
+				IDs:   members,
+			}
+			membersBodyBytes, err := json.Marshal(membersBody)
+			if err != nil {
+				return henv, fmt.Errorf("PatchGroups(): failed to marshal group members: %w", err)
+			}
+			_, err = sc.PutData(ctx, membersPath, "", headers, membersBodyBytes)
+			if err != nil {
+				return henv, fmt.Errorf("PatchGroups(): failed to PUT members for group %s in SMD: %w", group.Label, err)
+			}
 		}
 		return henv, nil
 	})
