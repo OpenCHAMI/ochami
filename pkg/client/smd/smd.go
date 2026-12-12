@@ -148,7 +148,7 @@ type Group struct {
 	Description    string         `json:"description" yaml:"description"`
 	Tags           []string       `json:"tags,omitempty" yaml:"tags,omitempty"`
 	ExclusiveGroup string         `json:"exclusiveGroup,omitempty" yaml:"exclusiveGroup,omitempty"`
-	Members        GroupMemberIDs `json:"members,omitzero" yaml:"members,omitzero"`
+	Members        GroupMemberIDs `json:"members,omitzero" yaml:"members,omitempty"`
 }
 
 // GroupMemberIDs represents the payload structure for SMD group member IDs.
