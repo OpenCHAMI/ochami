@@ -12,6 +12,7 @@ package smd
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -359,6 +360,114 @@ func TestPatchGroupFields_Body(t *testing.T) {
 				t.Errorf("body = %s, want %s", gotBody, tc.wantBody)
 			}
 		})
+	}
+}
+
+// TestPatchGroups_Body_ExcludesMembers verifies PatchGroups sends description
+// and tags in the PATCH body but excludes members, which are instead PUT to
+// /groups/<label>/members.
+func TestPatchGroups_Body_ExcludesMembers(t *testing.T) {
+	var (
+		patchMethod, patchPath string
+		patchBody              []byte
+		putMethod, putPath     string
+		putBody                []byte
+	)
+	sc, srv := newTestSMD(t, func(w http.ResponseWriter, r *http.Request) {
+		var err error
+		switch r.Method {
+		case http.MethodPatch:
+			patchMethod, patchPath = r.Method, r.URL.Path
+			patchBody, err = io.ReadAll(r.Body)
+		case http.MethodPut:
+			putMethod, putPath = r.Method, r.URL.Path
+			putBody, err = io.ReadAll(r.Body)
+		}
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	defer srv.Close()
+
+	group := Group{
+		Label:       "compute",
+		Description: "Compute nodes",
+		Tags:        []string{"prod", "x86"},
+	}
+	group.Members.IDs = []string{"x0c0s0b0n0", "x0c0s0b0n1"}
+
+	results := sc.PatchGroups(context.Background(), []Group{group}, "tok")
+	if len(results) != 1 || results[0].Err != nil {
+		t.Fatalf("PatchGroups = %v, want success", results)
+	}
+
+	// Verify PATCH request
+	if patchMethod != http.MethodPatch || patchPath != "/groups/compute" {
+		t.Errorf("PATCH = %s %s, want PATCH /groups/compute", patchMethod, patchPath)
+	}
+	// PATCH body should not contain members
+	var patchJSON map[string]any
+	if err := json.Unmarshal(patchBody, &patchJSON); err != nil {
+		t.Fatalf("unmarshal PATCH body: %v", err)
+	}
+	if desc, ok := patchJSON["description"].(string); !ok || desc != "Compute nodes" {
+		t.Errorf("PATCH body description = %v, want \"Compute nodes\"", patchJSON["description"])
+	}
+	if tags, ok := patchJSON["tags"].([]any); !ok || len(tags) != 2 {
+		t.Errorf("PATCH body tags = %v, want 2 tags", patchJSON["tags"])
+	}
+	if _, hasMembers := patchJSON["members"]; hasMembers {
+		t.Errorf("PATCH body should not contain \"members\" field, got %v", patchJSON["members"])
+	}
+
+	// Verify PUT request to /members endpoint
+	if putMethod != http.MethodPut || putPath != "/groups/compute/members" {
+		t.Errorf("PUT = %s %s, want PUT /groups/compute/members", putMethod, putPath)
+	}
+	var putJSON map[string]any
+	if err := json.Unmarshal(putBody, &putJSON); err != nil {
+		t.Fatalf("unmarshal PUT body: %v", err)
+	}
+	if g, ok := putJSON["group"].(string); !ok || g != "compute" {
+		t.Errorf("PUT body group = %v, want \"compute\"", putJSON["group"])
+	}
+	if ids, ok := putJSON["ids"].([]any); !ok || len(ids) != 2 {
+		t.Errorf("PUT body ids = %v, want 2 member ids", putJSON["ids"])
+	}
+}
+
+// TestPatchGroups_NoMembersSkipsPUT verifies PatchGroups skips the PUT to
+// /members when the group has no members.
+func TestPatchGroups_NoMembersSkipsPUT(t *testing.T) {
+	var patchCount, putCount int
+	sc, srv := newTestSMD(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPatch:
+			patchCount++
+		case http.MethodPut:
+			putCount++
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	defer srv.Close()
+
+	group := Group{
+		Label:       "compute",
+		Description: "Compute nodes",
+		Tags:        []string{"prod"},
+	}
+	// No members set
+
+	results := sc.PatchGroups(context.Background(), []Group{group}, "tok")
+	if len(results) != 1 || results[0].Err != nil {
+		t.Fatalf("PatchGroups = %v, want success", results)
+	}
+	if patchCount != 1 {
+		t.Errorf("PATCH count = %d, want 1", patchCount)
+	}
+	if putCount != 0 {
+		t.Errorf("PUT count = %d, want 0 (no members to PUT)", putCount)
 	}
 }
 
