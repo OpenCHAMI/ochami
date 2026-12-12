@@ -8,7 +8,7 @@ ochami-metadata - Communicate with the Metadata Service
 
 *ochami metadata* [_global-options_] _command_ [_command-options_] [_arguments_]
 
-*ochami metadata* (*defaults* | *group* | *instance* | *peer*) *add* [-e] [-f _format_] [-d (_data_ | @_path_)]++
+*ochami metadata* (*defaults* | *group* | *instance* | *peer*) *add* [-e] [--update-existing] [-f _format_] [-d (_data_ | @_path_)]++
 *ochami metadata* (*defaults* | *group* | *instance* | *peer*) *delete* [--no-confirm] _uid_...++
 *ochami metadata* (*defaults* | *group* | *instance* | *peer*) *get* [-F _format_] _uid_++
 *ochami metadata* (*defaults* | *group* | *instance* | *peer*) *list* [-F _format_]++
@@ -550,10 +550,10 @@ Manage cloud-init group templates in the metadata service.
 
 Subcommands for this command are as follows:
 
-*add* [-e] [-f _format_] < _file_++
-*add* [-e] [-f _format_] -d @_file_++
-*add* [-e] [-f _format_] -d @- < _file_++
-*add* [-e] [-f _format_] -d _data_
+*add* [-e] [--update-existing] [-f _format_] < _file_++
+*add* [-e] [--update-existing] [-f _format_] -d @_file_++
+*add* [-e] [--update-existing] [-f _format_] -d @- < _file_++
+*add* [-e] [--update-existing] [-f _format_] -d _data_
 	Add one or more groups to metadata-service.
 
 	In the first and third forms of the command, data is read from standard
@@ -575,6 +575,12 @@ Subcommands for this command are as follows:
 		annotations, instead of the simple API. Without this
 		flag, only the spec is sent and labels/annotations cannot be
 		specified. See *SIMPLE VERSUS ADVANCED API* for details.
+
+	*--update-existing*
+		When a group with the same name already exists, update it instead
+		of creating a new group. This prevents duplicate entries by first
+		listing existing groups, then updating matches via their UID while
+		only adding new groups. Works with both simple and envelope APIs.
 
 	*-d, --data* (_data_ | @_path_ | @-)
 		Specify raw _data_ to send, the _path_ to a file to read payload data
@@ -663,6 +669,22 @@ Subcommands for this command are as follows:
 	# Add multiple groups from file
 	ochami metadata group add -d @groups.json
 	```
+
+		# Update existing groups instead of creating duplicates
+		ochami metadata group add --update-existing -d '{
+		  "name": "compute-group",
+		  "template": "#cloud-config\npackages:\n  - nfs-common\n"
+		}'
+
+		# Update existing groups with envelope API (preserves labels/annotations)
+		ochami metadata group add --update-existing -e -d '{
+		  "metadata": {
+		    "name": "compute-group"
+		  },
+		  "spec": {
+		    "template": "#cloud-config\npackages:\n  - nfs-common\n"
+		  }
+		}'
 
 *delete* [--no-confirm] _uid_...
 	Delete one or more groups identified by _uid_. Unless *--no-confirm* is
@@ -905,10 +927,10 @@ Manage instance information in the metadata service.
 
 Subcommands for this command are as follows:
 
-*add* [-e] [-f _format_] < _file_++
-*add* [-e] [-f _format_] -d @_file_++
-*add* [-e] [-f _format_] -d @- < _file_++
-*add* [-e] [-f _format_] -d _data_
+*add* [-e] [--update-existing] [-f _format_] < _file_++
+*add* [-e] [--update-existing] [-f _format_] -d @_file_++
+*add* [-e] [--update-existing] [-f _format_] -d @- < _file_++
+*add* [-e] [--update-existing] [-f _format_] -d _data_
 	Add one or more instance infos to metadata-service.
 
 	In the first and third forms of the command, data is read from standard
@@ -930,6 +952,12 @@ Subcommands for this command are as follows:
 		annotations, instead of the simple API. Without this
 		flag, only the spec is sent and labels/annotations cannot be
 		specified. See *SIMPLE VERSUS ADVANCED API* for details.
+
+	*--update-existing*
+		When an instance with the same name already exists, update it instead
+		of creating a new instance. This prevents duplicate entries by first
+		listing existing instances, then updating matches via their UID while
+		only adding new instances. Works with both simple and envelope APIs.
 
 	*-d, --data* (_data_ | @_path_ | @-)
 		Specify raw _data_ to send, the _path_ to a file to read payload data
@@ -997,6 +1025,24 @@ Subcommands for this command are as follows:
 
 	# Add multiple instances from file
 	ochami metadata instance add -d @instances.json
+
+	# Update existing instances instead of creating duplicates
+	ochami metadata instance add --update-existing -d '{
+	  "name": "x1000c0s0b0n0-instance",
+	  "instance_id": "x1000c0s0b0n0",
+	  "hostname": "nid001000.demo.cluster"
+	}'
+
+	# Update existing instances with envelope API (preserves labels/annotations)
+	ochami metadata instance add --update-existing -e -d '{
+	  "metadata": {
+	    "name": "x1000c0s0b0n0-instance"
+	  },
+	  "spec": {
+	    "instance_id": "x1000c0s0b0n0",
+	    "hostname": "nid001000.demo.cluster"
+	  }
+	}'
 	```
 
 *delete* [--no-confirm] _uid_...

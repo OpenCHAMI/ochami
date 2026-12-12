@@ -5,6 +5,9 @@
 package group
 
 import (
+	"encoding/json"
+	"fmt"
+
 	metadata_service_client "github.com/openchami/metadata-service/pkg/client"
 	"github.com/spf13/cobra"
 
@@ -13,13 +16,15 @@ import (
 	"github.com/openchami/ochami/internal/cli"
 	"github.com/openchami/ochami/pkg/client"
 	"github.com/openchami/ochami/pkg/client/metadata_service"
+	"github.com/openchami/ochami/pkg/format"
 
 	metadata_service_lib "github.com/openchami/ochami/internal/cli/metadata_service"
 )
 
 // metadataGroupAddOptions holds the flag values for the metadata group add command.
 type metadataGroupAddOptions struct {
-	Envelope bool
+	Envelope       bool
+	UpdateExisting bool
 }
 
 // runCoreMetadataGroupAdd contains the core logic for the metadata group add command.
@@ -47,8 +52,64 @@ func runCoreMetadataGroupAdd(cmd *cobra.Command, opts *metadataGroupAddOptions, 
 			}
 		}
 
-		// Send off requests
-		results = metadataServiceClient.AddGroups(cmd.Context(), rt.Token, groups)
+		// If update-existing is enabled, check for existing groups and update them
+		if opts.UpdateExisting {
+			// List existing groups
+			existingList, err := metadataServiceClient.ListGroups(cmd.Context(), rt.Token, format.DataFormatJson)
+			if err != nil {
+				return fmt.Errorf("failed to list existing groups: %w", err)
+			}
+
+			// Parse the existing groups to get their names and UIDs
+			var existingGroups []api.Group
+			if err := json.Unmarshal(existingList, &existingGroups); err != nil {
+				return fmt.Errorf("failed to parse existing groups: %w", err)
+			}
+
+			// Build a map of name -> UID for existing groups
+			nameToUID := make(map[string]string)
+			for _, existing := range existingGroups {
+				if existing.Metadata.Name == "" {
+					continue
+				}
+				nameToUID[existing.Metadata.Name] = existing.Metadata.UID
+			}
+
+			// Separate groups into those to update and those to add
+			var groupsToAdd []metadata_service_client.CreateGroupRequest
+			var updatedNames []string
+
+			for _, group := range groups {
+				if group.Metadata.Name == "" {
+					continue
+				}
+				if uid, exists := nameToUID[group.Metadata.Name]; exists {
+					// Group exists, update it
+					updateRequest := metadata_service_client.UpdateGroupRequest(group)
+					updatedGroup, err := metadataServiceClient.SetGroup(cmd.Context(), rt.Token, uid, updateRequest)
+					if err != nil {
+						rt.Logger.Warn().Msgf("Failed to update group %s: %v", group.Metadata.Name, err)
+						continue
+					}
+					updatedNames = append(updatedNames, updatedGroup.Metadata.Name)
+				} else {
+					// Group doesn't exist, add it
+					groupsToAdd = append(groupsToAdd, group)
+				}
+			}
+
+			if len(updatedNames) > 0 {
+				rt.Logger.Info().Msgf("Groups updated: %q", updatedNames)
+			}
+
+			// Add remaining groups
+			if len(groupsToAdd) > 0 {
+				results = metadataServiceClient.AddGroups(cmd.Context(), rt.Token, groupsToAdd)
+			}
+		} else {
+			// Send off requests without update logic
+			results = metadataServiceClient.AddGroups(cmd.Context(), rt.Token, groups)
+		}
 	} else {
 		// Use simple API (spec)
 
@@ -64,8 +125,63 @@ func runCoreMetadataGroupAdd(cmd *cobra.Command, opts *metadataGroupAddOptions, 
 			}
 		}
 
-		// Send off requests
-		results = metadataServiceClient.AddGroupSpecs(cmd.Context(), rt.Token, groups)
+		// If update-existing is enabled, check for existing groups and update them
+		if opts.UpdateExisting {
+			// List existing groups
+			existingList, err := metadataServiceClient.ListGroups(cmd.Context(), rt.Token, format.DataFormatJson)
+			if err != nil {
+				return fmt.Errorf("failed to list existing groups: %w", err)
+			}
+
+			// Parse the existing groups to get their names and UIDs
+			var existingGroups []api.Group
+			if err := json.Unmarshal(existingList, &existingGroups); err != nil {
+				return fmt.Errorf("failed to parse existing groups: %w", err)
+			}
+
+			// Build a map of name -> UID for existing groups
+			nameToUID := make(map[string]string)
+			for _, existing := range existingGroups {
+				if existing.Metadata.Name == "" {
+					continue
+				}
+				nameToUID[existing.Metadata.Name] = existing.Metadata.UID
+			}
+
+			// Separate groups into those to update and those to add
+			var groupsToAdd []metadata_service.GroupSpec
+			var updatedNames []string
+
+			for _, group := range groups {
+				if group.Name == "" {
+					continue
+				}
+				if uid, exists := nameToUID[group.Name]; exists {
+					// Group exists, update it
+					updatedGroup, err := metadataServiceClient.SetGroupSpec(cmd.Context(), rt.Token, uid, group.GroupSpec)
+					if err != nil {
+						rt.Logger.Warn().Msgf("Failed to update group %s: %v", group.Name, err)
+						continue
+					}
+					updatedNames = append(updatedNames, updatedGroup.Metadata.Name)
+				} else {
+					// Group doesn't exist, add it
+					groupsToAdd = append(groupsToAdd, group)
+				}
+			}
+
+			if len(updatedNames) > 0 {
+				rt.Logger.Info().Msgf("Groups updated: %q", updatedNames)
+			}
+
+			// Add remaining groups
+			if len(groupsToAdd) > 0 {
+				results = metadataServiceClient.AddGroupSpecs(cmd.Context(), rt.Token, groupsToAdd)
+			}
+		} else {
+			// Send off requests without update logic
+			results = metadataServiceClient.AddGroupSpecs(cmd.Context(), rt.Token, groups)
+		}
 	}
 
 	var names []string
@@ -160,7 +276,25 @@ See ochami-metadata(1) for more details.`,
   echo '<json_data>' | ochami metadata group add -d @-
   echo '<json_data>' | ochami metadata group add
   echo '<yaml_data>' | ochami metadata group add -f yaml -d @-
-  echo '<yaml_data>' | ochami metadata group add -f yaml`,
+  echo '<yaml_data>' | ochami metadata group add -f yaml
+
+  # Update existing groups instead of creating duplicates
+  ochami metadata group add --update-existing -d \
+    '{
+       "name": "compute-group",
+       "template": "#cloud-config\npackages:\n  - nfs-common\n"
+     }'
+
+  # Update existing groups with envelope API (preserves labels/annotations)
+  ochami metadata group add --update-existing -e -d \
+    '{
+       "metadata": {
+         "name": "compute-group"
+       },
+       "spec": {
+         "template": "#cloud-config\npackages:\n  - nfs-common\n"
+       }
+     }'`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			// Get runtime from context (always available since cmd/root.go injects it)
 			rt, err := cli.RuntimeFromCommand(cmd)
@@ -181,6 +315,9 @@ See ochami-metadata(1) for more details.`,
 			if cmd.Flag("envelope").Changed {
 				opts.Envelope, _ = cmd.Flags().GetBool("envelope")
 			}
+			if cmd.Flag("update-existing").Changed {
+				opts.UpdateExisting, _ = cmd.Flags().GetBool("update-existing")
+			}
 
 			return runCoreMetadataGroupAdd(cmd, opts, metadataServiceClient, rt)
 		},
@@ -188,6 +325,7 @@ See ochami-metadata(1) for more details.`,
 
 	// Create flags
 	metadataGroupAddCmd.Flags().StringP("data", "d", "", "payload data or (if starting with @) file containing payload data (can be - to read from stdin)")
+	metadataGroupAddCmd.Flags().Bool("update-existing", false, "Update existing groups instead of creating new groups")
 
 	cli.AddFormatInputFlag(metadataGroupAddCmd)
 	metadataGroupAddCmd.RegisterFlagCompletionFunc("format-input", cli.CompletionFormatData)

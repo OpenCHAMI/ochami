@@ -5,6 +5,9 @@
 package instance
 
 import (
+	"encoding/json"
+	"fmt"
+
 	metadata_service_client "github.com/openchami/metadata-service/pkg/client"
 	"github.com/spf13/cobra"
 
@@ -13,13 +16,15 @@ import (
 	"github.com/openchami/ochami/internal/cli"
 	"github.com/openchami/ochami/pkg/client"
 	"github.com/openchami/ochami/pkg/client/metadata_service"
+	"github.com/openchami/ochami/pkg/format"
 
 	metadata_service_lib "github.com/openchami/ochami/internal/cli/metadata_service"
 )
 
 // metadataInstanceAddOptions holds the flag values for the metadata instance add command.
 type metadataInstanceAddOptions struct {
-	Envelope bool
+	Envelope       bool
+	UpdateExisting bool
 }
 
 // runCoreMetadataInstanceAdd contains the core logic for the metadata instance add command.
@@ -47,8 +52,64 @@ func runCoreMetadataInstanceAdd(cmd *cobra.Command, opts *metadataInstanceAddOpt
 			}
 		}
 
-		// Send off requests
-		results = metadataServiceClient.AddInstanceInfos(cmd.Context(), rt.Token, instances)
+		// If update-existing is enabled, check for existing instances and update them
+		if opts.UpdateExisting {
+			// List existing instances
+			existingList, err := metadataServiceClient.ListInstanceInfos(cmd.Context(), rt.Token, format.DataFormatJson)
+			if err != nil {
+				return fmt.Errorf("failed to list existing instance infos: %w", err)
+			}
+
+			// Parse the existing instances to get their names and UIDs
+			var existingInstances []api.InstanceInfo
+			if err := json.Unmarshal(existingList, &existingInstances); err != nil {
+				return fmt.Errorf("failed to parse existing instance infos: %w", err)
+			}
+
+			// Build a map of name -> UID for existing instances
+			nameToUID := make(map[string]string)
+			for _, existing := range existingInstances {
+				if existing.Metadata.Name == "" {
+					continue
+				}
+				nameToUID[existing.Metadata.Name] = existing.Metadata.UID
+			}
+
+			// Separate instances into those to update and those to add
+			var instancesToAdd []metadata_service_client.CreateInstanceInfoRequest
+			var updatedNames []string
+
+			for _, instance := range instances {
+				if instance.Metadata.Name == "" {
+					continue
+				}
+				if uid, exists := nameToUID[instance.Metadata.Name]; exists {
+					// Instance exists, update it
+					updateRequest := metadata_service_client.UpdateInstanceInfoRequest(instance)
+					updatedInstance, err := metadataServiceClient.SetInstanceInfo(cmd.Context(), rt.Token, uid, updateRequest)
+					if err != nil {
+						rt.Logger.Warn().Msgf("Failed to update instance %s: %v", instance.Metadata.Name, err)
+						continue
+					}
+					updatedNames = append(updatedNames, updatedInstance.Metadata.Name)
+				} else {
+					// Instance doesn't exist, add it
+					instancesToAdd = append(instancesToAdd, instance)
+				}
+			}
+
+			if len(updatedNames) > 0 {
+				rt.Logger.Info().Msgf("Instance infos updated: %q", updatedNames)
+			}
+
+			// Add remaining instances
+			if len(instancesToAdd) > 0 {
+				results = metadataServiceClient.AddInstanceInfos(cmd.Context(), rt.Token, instancesToAdd)
+			}
+		} else {
+			// Send off requests without update logic
+			results = metadataServiceClient.AddInstanceInfos(cmd.Context(), rt.Token, instances)
+		}
 	} else {
 		// Use simple API (spec)
 
@@ -64,15 +125,72 @@ func runCoreMetadataInstanceAdd(cmd *cobra.Command, opts *metadataInstanceAddOpt
 			}
 		}
 
-		// Send off requests
-		results = metadataServiceClient.AddInstanceInfoSpecs(cmd.Context(), rt.Token, instances)
+		// If update-existing is enabled, check for existing instances and update them
+		if opts.UpdateExisting {
+			// List existing instances
+			existingList, err := metadataServiceClient.ListInstanceInfos(cmd.Context(), rt.Token, format.DataFormatJson)
+			if err != nil {
+				return fmt.Errorf("failed to list existing instance infos: %w", err)
+			}
+
+			// Parse the existing instances to get their names and UIDs
+			var existingInstances []api.InstanceInfo
+			if err := json.Unmarshal(existingList, &existingInstances); err != nil {
+				return fmt.Errorf("failed to parse existing instance infos: %w", err)
+			}
+
+			// Build a map of name -> UID for existing instances
+			nameToUID := make(map[string]string)
+			for _, existing := range existingInstances {
+				if existing.Metadata.Name == "" {
+					continue
+				}
+				nameToUID[existing.Metadata.Name] = existing.Metadata.UID
+			}
+
+			// Separate instances into those to update and those to add
+			var instancesToAdd []metadata_service.InstanceInfoSpec
+			var updatedNames []string
+
+			for _, instance := range instances {
+				if instance.Name == "" {
+					continue
+				}
+				if uid, exists := nameToUID[instance.Name]; exists {
+					// Instance exists, update it
+					updatedInstance, err := metadataServiceClient.SetInstanceInfoSpec(cmd.Context(), rt.Token, uid, instance.InstanceInfoSpec)
+					if err != nil {
+						rt.Logger.Warn().Msgf("Failed to update instance %s: %v", instance.Name, err)
+						continue
+					}
+					updatedNames = append(updatedNames, updatedInstance.Metadata.Name)
+				} else {
+					// Instance doesn't exist, add it
+					instancesToAdd = append(instancesToAdd, instance)
+				}
+			}
+
+			if len(updatedNames) > 0 {
+				rt.Logger.Info().Msgf("Instance infos updated: %q", updatedNames)
+			}
+
+			// Add remaining instances
+			if len(instancesToAdd) > 0 {
+				results = metadataServiceClient.AddInstanceInfoSpecs(cmd.Context(), rt.Token, instancesToAdd)
+			}
+		} else {
+			// Send off requests without update logic
+			results = metadataServiceClient.AddInstanceInfoSpecs(cmd.Context(), rt.Token, instances)
+		}
 	}
 
 	var names []string
 	for _, instance := range results.Values() {
 		names = append(names, instance.Metadata.Name)
 	}
-	rt.Logger.Info().Msgf("Instance infos created: %q", names)
+	if len(names) > 0 {
+		rt.Logger.Info().Msgf("Instance infos created: %q", names)
+	}
 	if err := cli.AggregateItemErrors(rt.Logger, results.Errors(), "Instance info addition"); err != nil {
 		return err
 	}
@@ -140,7 +258,27 @@ See ochami-metadata(1) for more details.`,
 
   # Add instances using data from stdin
   echo '<json_data>' | ochami metadata instance add -d @-
-  echo '<yaml_data>' | ochami metadata instance add -d @- -f yaml`,
+  echo '<yaml_data>' | ochami metadata instance add -d @- -f yaml
+
+  # Update existing instances instead of creating duplicates
+  ochami metadata instance add --update-existing -d \
+    '{
+       "name": "x1000c0s0b0n0-instance",
+       "instance_id": "x1000c0s0b0n0",
+       "hostname": "nid001000.demo.cluster"
+     }'
+
+  # Update existing instances with envelope API (preserves labels/annotations)
+  ochami metadata instance add --update-existing -e -d \
+    '{
+       "metadata": {
+         "name": "x1000c0s0b0n0-instance"
+       },
+       "spec": {
+         "instance_id": "x1000c0s0b0n0",
+         "hostname": "nid001000.demo.cluster"
+       }
+     }'`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			// Get runtime from context (always available since cmd/root.go injects it)
 			rt, err := cli.RuntimeFromCommand(cmd)
@@ -161,6 +299,9 @@ See ochami-metadata(1) for more details.`,
 			if cmd.Flag("envelope").Changed {
 				opts.Envelope, _ = cmd.Flags().GetBool("envelope")
 			}
+			if cmd.Flag("update-existing").Changed {
+				opts.UpdateExisting, _ = cmd.Flags().GetBool("update-existing")
+			}
 
 			return runCoreMetadataInstanceAdd(cmd, opts, metadataServiceClient, rt)
 		},
@@ -168,6 +309,7 @@ See ochami-metadata(1) for more details.`,
 
 	// Create flags
 	metadataInstanceAddCmd.Flags().StringP("data", "d", "", "payload data or (if starting with @) file containing payload data (can be - to read from stdin)")
+	metadataInstanceAddCmd.Flags().Bool("update-existing", false, "Update existing instances instead of creating new instances")
 
 	cli.AddFormatInputFlag(metadataInstanceAddCmd)
 	metadataInstanceAddCmd.RegisterFlagCompletionFunc("format-input", cli.CompletionFormatData)
