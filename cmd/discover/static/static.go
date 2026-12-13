@@ -144,7 +144,7 @@ func upsertOnConflict[T any](logger zerolog.Logger, items []T, describe func(T) 
 // of group that the group doesn't have yet are then added with the group
 // members API. Members the group already has, including ones not in group,
 // are left as they are.
-func updateGroup(ctx context.Context, smdClient *smd.SMDClient, group smd.Group, token string) client.Result[client.HTTPEnvelope] {
+func updateGroup(ctx context.Context, logger zerolog.Logger, smdClient *smd.SMDClient, group smd.Group, token string) client.Result[client.HTTPEnvelope] {
 	results := smdClient.PatchGroups(ctx, []smd.Group{group}, token)
 	if len(results) != 1 {
 		return client.Result[client.HTTPEnvelope]{Err: cli.Errorf(cli.CodeGeneric, "updating group returned %d results, want one", len(results))}
@@ -175,10 +175,11 @@ func updateGroup(ctx context.Context, smdClient *smd.SMDClient, group smd.Group,
 	if err != nil {
 		return client.Result[client.HTTPEnvelope]{Err: err}
 	}
-	for _, r := range memberResults {
-		if r.Err != nil {
-			return r
-		}
+	// Keep every member's error, not only the first: the batch can mix HTTP
+	// failures with transport errors or an interruption, and the combined error
+	// carries CodeMixed or the cancellation for the caller to report.
+	if err := cli.AggregateItemErrors(logger, memberResults.Errors(), fmt.Sprintf("adding members to group %s", group.Label)); err != nil {
+		return client.Result[client.HTTPEnvelope]{Value: results[0].Value, Err: err}
 	}
 	return results[0]
 }
@@ -561,7 +562,7 @@ See ochami-discover(1) for more details.`,
 						return results[0]
 					},
 					func(group smd.Group) client.Result[client.HTTPEnvelope] {
-						return updateGroup(cmd.Context(), smdClient, group, rt.Token)
+						return updateGroup(cmd.Context(), rt.Logger, smdClient, group, rt.Token)
 					})
 				for _, err := range groupErrs {
 					rt.Logger.Error().Err(err).Msg("failed to add or update group in SMD")

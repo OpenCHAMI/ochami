@@ -21,11 +21,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 
 	"github.com/spf13/cobra"
 
+	"github.com/openchami/ochami/internal/cli"
 	"github.com/openchami/ochami/pkg/client"
 	"github.com/openchami/ochami/pkg/client/smd"
 )
@@ -223,6 +225,8 @@ type fakeGroupSMD struct {
 	mu       sync.Mutex
 	members  string // JSON body returned for the members GET
 	requests []string
+	// onPost, when set, answers a member POST instead of 201 Created.
+	onPost func(w http.ResponseWriter, r *http.Request, body string)
 }
 
 func (f *fakeGroupSMD) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -242,6 +246,10 @@ func (f *fakeGroupSMD) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, f.members)
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/members"):
+		if f.onPost != nil {
+			f.onPost(w, r, string(body))
+			return
+		}
 		w.WriteHeader(http.StatusCreated)
 	default:
 		w.WriteHeader(http.StatusBadRequest)
@@ -297,7 +305,7 @@ func TestUpdateGroup_AddsMissingMembers(t *testing.T) {
 				t.Fatalf("NewClient: %v", err)
 			}
 
-			result := updateGroup(context.Background(), sc, tt.group, "")
+			result := updateGroup(context.Background(), zerolog.Nop(), sc, tt.group, "")
 			if result.Err != nil {
 				t.Fatalf("updateGroup: %v", result.Err)
 			}
@@ -320,4 +328,77 @@ func TestUpdateGroup_AddsMissingMembers(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestUpdateGroup_KeepsEveryMemberError verifies that a failed member POST
+// does not hide the others: each failure is kept in the returned error, and an
+// interruption in the batch is still reported as one.
+func TestUpdateGroup_KeepsEveryMemberError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("every failed member is kept", func(t *testing.T) {
+		t.Parallel()
+
+		fake := &fakeGroupSMD{
+			members: `{"ids":[]}`,
+			onPost: func(w http.ResponseWriter, _ *http.Request, _ string) {
+				w.WriteHeader(http.StatusInternalServerError)
+			},
+		}
+		srv := httptest.NewServer(fake)
+		defer srv.Close()
+		sc, err := smd.NewClient(srv.URL)
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		result := updateGroup(context.Background(), zerolog.Nop(), sc, newGroup("compute", "x1c0s0b0n0", "x1c0s0b0n1"), "")
+		if result.Err == nil {
+			t.Fatal("updateGroup succeeded, want the member errors")
+		}
+		var multi interface{ Unwrap() []error }
+		if !errors.As(result.Err, &multi) || len(multi.Unwrap()) != 2 {
+			t.Fatalf("got %v, want both member errors", result.Err)
+		}
+		if !errors.Is(result.Err, client.UnsuccessfulHTTPError) {
+			t.Errorf("got %v, want an unsuccessful HTTP error", result.Err)
+		}
+		if code := cli.ExitCode(result.Err); code != cli.CodeHTTP {
+			t.Errorf("exit code %d (%s), want %d (%s)", code, cli.CodeName(code), cli.CodeHTTP, cli.CodeName(cli.CodeHTTP))
+		}
+	})
+
+	t.Run("an interruption after a failed member is reported", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		firstDone := make(chan struct{})
+		fake := &fakeGroupSMD{
+			members: `{"ids":[]}`,
+			onPost: func(w http.ResponseWriter, r *http.Request, body string) {
+				if strings.Contains(body, "x1c0s0b0n0") {
+					w.WriteHeader(http.StatusInternalServerError)
+					close(firstDone)
+					return
+				}
+				// The second member is still in flight when the user interrupts.
+				<-firstDone
+				time.Sleep(50 * time.Millisecond)
+				cancel()
+				<-r.Context().Done()
+			},
+		}
+		srv := httptest.NewServer(fake)
+		defer srv.Close()
+		sc, err := smd.NewClient(srv.URL)
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		result := updateGroup(ctx, zerolog.Nop(), sc, newGroup("compute", "x1c0s0b0n0", "x1c0s0b0n1"), "")
+		if !errors.Is(result.Err, context.Canceled) {
+			t.Errorf("got %v, want the interruption to be reported", result.Err)
+		}
+	})
 }
