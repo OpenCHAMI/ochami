@@ -517,6 +517,7 @@ See ochami-discover(1) for more details.`,
 						return results[0]
 					},
 					func(group smd.Group) client.Result[client.HTTPEnvelope] {
+						// PatchGroups handles both PATCH for metadata and PUT for members
 						results := smdClient.PatchGroups(cmd.Context(), []smd.Group{group}, rt.Token)
 						if len(results) != 1 {
 							return client.Result[client.HTTPEnvelope]{Err: cli.Errorf(cli.CodeGeneric, "updating group returned %d results, want one", len(results))}

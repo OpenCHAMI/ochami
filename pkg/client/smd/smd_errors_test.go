@@ -186,7 +186,7 @@ func TestIterativeWrites_PreserveMixedResultAlignment(t *testing.T) {
 		{"PatchEthernetInterfaces", http.MethodPatch, func(sc *SMDClient) (client.BatchResult[client.HTTPEnvelope], error) {
 			return sc.PatchEthernetInterfaces(context.Background(), []EthernetInterface{{ID: "deadbeef0000"}, {ID: "deadbeef0001"}}, "tok"), nil
 		}},
-		{"PatchGroups", http.MethodPatch, func(sc *SMDClient) (client.BatchResult[client.HTTPEnvelope], error) {
+		{"PatchGroups", "PATCH-or-GET", func(sc *SMDClient) (client.BatchResult[client.HTTPEnvelope], error) {
 			return sc.PatchGroups(context.Background(), []Group{{Label: "compute"}, {Label: "storage"}}, "tok"), nil
 		}},
 		{"PatchGroupFields", http.MethodPatch, func(sc *SMDClient) (client.BatchResult[client.HTTPEnvelope], error) {
@@ -198,7 +198,18 @@ func TestIterativeWrites_PreserveMixedResultAlignment(t *testing.T) {
 			requests := 0
 			sc, srv := newTestSMD(t, func(w http.ResponseWriter, r *http.Request) {
 				requests++
-				if r.Method != tc.wantMethod {
+				// Special handling for PatchGroups which does GET + PATCH
+				if tc.wantMethod == "PATCH-or-GET" {
+					if r.Method == http.MethodGet {
+						// GET /groups/<label>/members returns empty members list
+						w.Header().Set("Content-Type", "application/json")
+						w.Write([]byte(`{"ids":[]}`))
+						return
+					}
+					if r.Method != http.MethodPatch {
+						t.Errorf("request method = %s, want PATCH", r.Method)
+					}
+				} else if r.Method != tc.wantMethod {
 					t.Errorf("request method = %s, want %s", r.Method, tc.wantMethod)
 				}
 				if got := r.Header.Get("Authorization"); got != "Bearer tok" {
@@ -668,6 +679,12 @@ func TestSMD_InvalidID(t *testing.T) {
 			var requests atomic.Int32
 			sc, srv := newTestSMD(t, func(w http.ResponseWriter, r *http.Request) {
 				requests.Add(1)
+				// PatchGroups does GET /groups/<label>/members first
+				if tc.name == "patch groups" && r.Method == http.MethodGet {
+					w.Header().Set("Content-Type", "application/json")
+					w.Write([]byte(`{"ids":[]}`))
+					return
+				}
 				w.WriteHeader(http.StatusOK)
 			})
 			defer srv.Close()
@@ -684,8 +701,13 @@ func TestSMD_InvalidID(t *testing.T) {
 			if results[1].Err != nil {
 				t.Errorf("results[1].Err = %v, want nil", results[1].Err)
 			}
-			if got := requests.Load(); got != 1 {
-				t.Errorf("request count = %d, want 1", got)
+			// PatchGroups makes GET + PATCH (2 requests for valid ID), others make 1
+			wantRequests := int32(1)
+			if tc.name == "patch groups" {
+				wantRequests = 2
+			}
+			if got := requests.Load(); got != wantRequests {
+				t.Errorf("request count = %d, want %d", got, wantRequests)
 			}
 		})
 	}

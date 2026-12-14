@@ -12,6 +12,7 @@ package smd
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -362,6 +363,119 @@ func TestPatchGroupFields_Body(t *testing.T) {
 	}
 }
 
+// TestPatchGroups_Body_ExcludesMembers verifies PatchGroups sends description
+// and tags in the PATCH body but excludes members, and calls PostGroupMembers
+// for missing members after querying existing members.
+func TestPatchGroups_Body_ExcludesMembers(t *testing.T) {
+	var (
+		patchMethod, patchPath string
+		patchBody              []byte
+		postMethod, postPath   string
+		postBody               []byte
+	)
+	sc, srv := newTestSMD(t, func(w http.ResponseWriter, r *http.Request) {
+		var err error
+		switch r.Method {
+		case http.MethodPatch:
+			patchMethod, patchPath = r.Method, r.URL.Path
+			patchBody, err = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			// Return empty members list for GET /groups/<label>/members
+			w.Write([]byte(`{"ids":[]}`))
+		case http.MethodPost:
+			postMethod, postPath = r.Method, r.URL.Path
+			postBody, err = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusCreated)
+		}
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+		}
+	})
+	defer srv.Close()
+
+	group := Group{
+		Label:       "compute",
+		Description: "Compute nodes",
+		Tags:        []string{"prod", "x86"},
+	}
+	group.Members.IDs = []string{"x0c0s0b0n0", "x0c0s0b0n1"}
+
+	results := sc.PatchGroups(context.Background(), []Group{group}, "tok")
+	if len(results) != 1 || results[0].Err != nil {
+		t.Fatalf("PatchGroups = %v, want success", results)
+	}
+
+	// Verify PATCH request
+	if patchMethod != http.MethodPatch || patchPath != "/groups/compute" {
+		t.Errorf("PATCH = %s %s, want PATCH /groups/compute", patchMethod, patchPath)
+	}
+	// PATCH body should not contain members
+	var patchJSON map[string]any
+	if err := json.Unmarshal(patchBody, &patchJSON); err != nil {
+		t.Fatalf("unmarshal PATCH body: %v", err)
+	}
+	if desc, ok := patchJSON["description"].(string); !ok || desc != "Compute nodes" {
+		t.Errorf("PATCH body description = %v, want \"Compute nodes\"", patchJSON["description"])
+	}
+	if tags, ok := patchJSON["tags"].([]any); !ok || len(tags) != 2 {
+		t.Errorf("PATCH body tags = %v, want 2 tags", patchJSON["tags"])
+	}
+	if _, hasMembers := patchJSON["members"]; hasMembers {
+		t.Errorf("PATCH body should not contain \"members\" field, got %v", patchJSON["members"])
+	}
+
+	// Verify POST request to /members endpoint for missing members
+	if postMethod != http.MethodPost || postPath != "/groups/compute/members" {
+		t.Errorf("POST = %s %s, want POST /groups/compute/members", postMethod, postPath)
+	}
+	var postJSON map[string]any
+	if err := json.Unmarshal(postBody, &postJSON); err != nil {
+		t.Fatalf("unmarshal POST body: %v", err)
+	}
+	if id, ok := postJSON["id"].(string); !ok || (id != "x0c0s0b0n0" && id != "x0c0s0b0n1") {
+		t.Errorf("POST body id = %v, want one of the missing member ids", postJSON["id"])
+	}
+}
+
+// TestPatchGroups_NoMembersSkipsPOST verifies PatchGroups skips the POST to
+// /members when the group has no configured members.
+func TestPatchGroups_NoMembersSkipsPOST(t *testing.T) {
+	var patchCount, postCount int
+	sc, srv := newTestSMD(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPatch:
+			patchCount++
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			// Return empty members list for GET /groups/<label>/members
+			w.Write([]byte(`{"ids":[]}`))
+		case http.MethodPost:
+			postCount++
+			w.WriteHeader(http.StatusCreated)
+		}
+	})
+	defer srv.Close()
+
+	group := Group{
+		Label:       "compute",
+		Description: "Compute nodes",
+		Tags:        []string{"prod"},
+	}
+	// No members set
+
+	results := sc.PatchGroups(context.Background(), []Group{group}, "tok")
+	if len(results) != 1 || results[0].Err != nil {
+		t.Fatalf("PatchGroups = %v, want success", results)
+	}
+	if patchCount != 1 {
+		t.Errorf("PATCH count = %d, want 1", patchCount)
+	}
+	if postCount != 0 {
+		t.Errorf("POST count = %d, want 0 (no missing members to POST)", postCount)
+	}
+}
+
 // TestBulkDeletes verifies the "*All" delete helpers issue DELETE to their
 // respective collection endpoints.
 func TestBulkDeletes(t *testing.T) {
@@ -442,7 +556,7 @@ func TestSMDClient_SingleResourceAndBulkDeletePaths(t *testing.T) {
 		}, http.MethodPatch, "/Inventory/EthernetInterfaces/eth0"},
 		{"patch group", func(c *SMDClient) error {
 			return c.PatchGroups(context.Background(), []Group{{Label: "compute"}}, "tok")[0].Err
-		}, http.MethodPatch, "/groups/compute"},
+		}, "PATCH-or-GET", "/groups/compute"},
 		{"patch group fields", func(c *SMDClient) error {
 			return c.PatchGroupFields(context.Background(), []GroupPatch{{Label: "compute"}}, "tok")[0].Err
 		}, http.MethodPatch, "/groups/compute"},
@@ -456,6 +570,12 @@ func TestSMDClient_SingleResourceAndBulkDeletePaths(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var gotMethod, gotPath, gotAuth string
 			c, srv := newTestSMD(t, func(w http.ResponseWriter, r *http.Request) {
+				// PatchGroups does GET /groups/<label>/members first - skip capturing for GET
+				if tc.name == "patch group" && r.Method == http.MethodGet && r.URL.Path == "/groups/compute/members" {
+					w.Header().Set("Content-Type", "application/json")
+					w.Write([]byte(`{"ids":[]}`))
+					return
+				}
 				gotMethod, gotPath, gotAuth = r.Method, r.URL.Path, r.Header.Get("Authorization")
 				w.WriteHeader(http.StatusOK)
 			})
@@ -463,7 +583,12 @@ func TestSMDClient_SingleResourceAndBulkDeletePaths(t *testing.T) {
 			if err := tc.call(c); err != nil {
 				t.Fatalf("call: %v", err)
 			}
-			if gotMethod != tc.wantMethod || gotPath != tc.wantPath {
+			// PatchGroups does GET + PATCH, check PATCH request
+			if tc.name == "patch group" {
+				if gotMethod != http.MethodPatch || gotPath != tc.wantPath {
+					t.Errorf("PATCH request = %s %s, want %s %s", gotMethod, gotPath, http.MethodPatch, tc.wantPath)
+				}
+			} else if gotMethod != tc.wantMethod || gotPath != tc.wantPath {
 				t.Errorf("request = %s %s, want %s %s", gotMethod, gotPath, tc.wantMethod, tc.wantPath)
 			}
 			if gotAuth != "Bearer tok" {
