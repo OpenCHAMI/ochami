@@ -364,14 +364,14 @@ func TestPatchGroupFields_Body(t *testing.T) {
 }
 
 // TestPatchGroups_Body_ExcludesMembers verifies PatchGroups sends description
-// and tags in the PATCH body but excludes members, which are instead PUT to
-// /groups/<label>/members.
+// and tags in the PATCH body but excludes members, and calls PostGroupMembers
+// for missing members after querying existing members.
 func TestPatchGroups_Body_ExcludesMembers(t *testing.T) {
 	var (
 		patchMethod, patchPath string
 		patchBody              []byte
-		putMethod, putPath     string
-		putBody                []byte
+		postMethod, postPath   string
+		postBody               []byte
 	)
 	sc, srv := newTestSMD(t, func(w http.ResponseWriter, r *http.Request) {
 		var err error
@@ -379,14 +379,18 @@ func TestPatchGroups_Body_ExcludesMembers(t *testing.T) {
 		case http.MethodPatch:
 			patchMethod, patchPath = r.Method, r.URL.Path
 			patchBody, err = io.ReadAll(r.Body)
-		case http.MethodPut:
-			putMethod, putPath = r.Method, r.URL.Path
-			putBody, err = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			// Return empty members list for GET /groups/<label>/members
+			w.Write([]byte(`{"ids":[]}`))
+		case http.MethodPost:
+			postMethod, postPath = r.Method, r.URL.Path
+			postBody, err = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusCreated)
 		}
 		if err != nil {
 			t.Errorf("read request body: %v", err)
 		}
-		w.WriteHeader(http.StatusOK)
 	})
 	defer srv.Close()
 
@@ -421,34 +425,35 @@ func TestPatchGroups_Body_ExcludesMembers(t *testing.T) {
 		t.Errorf("PATCH body should not contain \"members\" field, got %v", patchJSON["members"])
 	}
 
-	// Verify PUT request to /members endpoint
-	if putMethod != http.MethodPut || putPath != "/groups/compute/members" {
-		t.Errorf("PUT = %s %s, want PUT /groups/compute/members", putMethod, putPath)
+	// Verify POST request to /members endpoint for missing members
+	if postMethod != http.MethodPost || postPath != "/groups/compute/members" {
+		t.Errorf("POST = %s %s, want POST /groups/compute/members", postMethod, postPath)
 	}
-	var putJSON map[string]any
-	if err := json.Unmarshal(putBody, &putJSON); err != nil {
-		t.Fatalf("unmarshal PUT body: %v", err)
+	var postJSON map[string]any
+	if err := json.Unmarshal(postBody, &postJSON); err != nil {
+		t.Fatalf("unmarshal POST body: %v", err)
 	}
-	if g, ok := putJSON["group"].(string); !ok || g != "compute" {
-		t.Errorf("PUT body group = %v, want \"compute\"", putJSON["group"])
-	}
-	if ids, ok := putJSON["ids"].([]any); !ok || len(ids) != 2 {
-		t.Errorf("PUT body ids = %v, want 2 member ids", putJSON["ids"])
+	if id, ok := postJSON["id"].(string); !ok || (id != "x0c0s0b0n0" && id != "x0c0s0b0n1") {
+		t.Errorf("POST body id = %v, want one of the missing member ids", postJSON["id"])
 	}
 }
 
-// TestPatchGroups_NoMembersSkipsPUT verifies PatchGroups skips the PUT to
-// /members when the group has no members.
-func TestPatchGroups_NoMembersSkipsPUT(t *testing.T) {
-	var patchCount, putCount int
+// TestPatchGroups_NoMembersSkipsPOST verifies PatchGroups skips the POST to
+// /members when the group has no configured members.
+func TestPatchGroups_NoMembersSkipsPOST(t *testing.T) {
+	var patchCount, postCount int
 	sc, srv := newTestSMD(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodPatch:
 			patchCount++
-		case http.MethodPut:
-			putCount++
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			// Return empty members list for GET /groups/<label>/members
+			w.Write([]byte(`{"ids":[]}`))
+		case http.MethodPost:
+			postCount++
+			w.WriteHeader(http.StatusCreated)
 		}
-		w.WriteHeader(http.StatusOK)
 	})
 	defer srv.Close()
 
@@ -466,8 +471,8 @@ func TestPatchGroups_NoMembersSkipsPUT(t *testing.T) {
 	if patchCount != 1 {
 		t.Errorf("PATCH count = %d, want 1", patchCount)
 	}
-	if putCount != 0 {
-		t.Errorf("PUT count = %d, want 0 (no members to PUT)", putCount)
+	if postCount != 0 {
+		t.Errorf("POST count = %d, want 0 (no missing members to POST)", postCount)
 	}
 }
 
@@ -551,7 +556,7 @@ func TestSMDClient_SingleResourceAndBulkDeletePaths(t *testing.T) {
 		}, http.MethodPatch, "/Inventory/EthernetInterfaces/eth0"},
 		{"patch group", func(c *SMDClient) error {
 			return c.PatchGroups(context.Background(), []Group{{Label: "compute"}}, "tok")[0].Err
-		}, http.MethodPatch, "/groups/compute"},
+		}, "PATCH-or-GET", "/groups/compute"},
 		{"patch group fields", func(c *SMDClient) error {
 			return c.PatchGroupFields(context.Background(), []GroupPatch{{Label: "compute"}}, "tok")[0].Err
 		}, http.MethodPatch, "/groups/compute"},
@@ -565,6 +570,12 @@ func TestSMDClient_SingleResourceAndBulkDeletePaths(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var gotMethod, gotPath, gotAuth string
 			c, srv := newTestSMD(t, func(w http.ResponseWriter, r *http.Request) {
+				// PatchGroups does GET /groups/<label>/members first - skip capturing for GET
+				if tc.name == "patch group" && r.Method == http.MethodGet && r.URL.Path == "/groups/compute/members" {
+					w.Header().Set("Content-Type", "application/json")
+					w.Write([]byte(`{"ids":[]}`))
+					return
+				}
 				gotMethod, gotPath, gotAuth = r.Method, r.URL.Path, r.Header.Get("Authorization")
 				w.WriteHeader(http.StatusOK)
 			})
@@ -572,7 +583,12 @@ func TestSMDClient_SingleResourceAndBulkDeletePaths(t *testing.T) {
 			if err := tc.call(c); err != nil {
 				t.Fatalf("call: %v", err)
 			}
-			if gotMethod != tc.wantMethod || gotPath != tc.wantPath {
+			// PatchGroups does GET + PATCH, check PATCH request
+			if tc.name == "patch group" {
+				if gotMethod != http.MethodPatch || gotPath != tc.wantPath {
+					t.Errorf("PATCH request = %s %s, want %s %s", gotMethod, gotPath, http.MethodPatch, tc.wantPath)
+				}
+			} else if gotMethod != tc.wantMethod || gotPath != tc.wantPath {
 				t.Errorf("request = %s %s, want %s %s", gotMethod, gotPath, tc.wantMethod, tc.wantPath)
 			}
 			if gotAuth != "Bearer tok" {

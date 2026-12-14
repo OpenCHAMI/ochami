@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/openchami/schemas/schemas"
@@ -860,10 +861,13 @@ func (sc *SMDClient) PatchEthernetInterfaces(ctx context.Context, eis []Ethernet
 // Group slice and a token, puts token in the request headers as an
 // authorization bearer, and for each group:
 //   - Sends PATCH /groups/<label> with description and tags (members excluded)
-//   - Sends PUT /groups/<label>/members with the member list if members are present
+//   - Queries existing members via GetGroupMembers
+//   - Computes missing members (configured but not existing)
+//   - Calls PostGroupMembers to add only the missing members
 //
 // The SMD API does not support members in the PATCH request body, so members
-// are managed separately via PUT to the /members endpoint.
+// are managed separately. Existing members are preserved and only missing
+// members from the configured list are added via PostGroupMembers.
 func (sc *SMDClient) PatchGroups(ctx context.Context, groups []Group, token string) client.BatchResult[client.HTTPEnvelope] {
 	headers := client.NewHTTPHeaders()
 	if token != "" {
@@ -877,8 +881,8 @@ func (sc *SMDClient) PatchGroups(ctx context.Context, groups []Group, token stri
 		if err != nil {
 			return client.HTTPEnvelope{}, fmt.Errorf("PatchGroups(): failed to join group path (%s) with group label (%s): %w", SMDRelpathGroups, group.Label, err)
 		}
-		// Save members and set to nil so PATCH doesn't include them
-		members := group.Members.IDs
+		// Save configured members and set to nil so PATCH doesn't include them
+		configuredMembers := group.Members.IDs
 		group.Members = GroupMemberIDs{}
 		body, err := json.Marshal(group)
 		if err != nil {
@@ -888,23 +892,28 @@ func (sc *SMDClient) PatchGroups(ctx context.Context, groups []Group, token stri
 		if err != nil {
 			return henv, fmt.Errorf("PatchGroups(): failed to PATCH group %s in SMD: %w", group.Label, err)
 		}
-		// If members were present, PUT them to /groups/<label>/members
-		if len(members) > 0 {
-			membersPath, err := url.JoinPath(groupPath, SMDSubpathMembers)
-			if err != nil {
-				return henv, fmt.Errorf("PatchGroups(): failed to join members path for group %s: %w", group.Label, err)
+		// Query existing members using GetGroupMembers
+		henvMembers, err := sc.GetGroupMembers(ctx, group.Label, token)
+		if err != nil {
+			return henv, fmt.Errorf("PatchGroups(): failed to GET existing members for group %s in SMD: %w", group.Label, err)
+		}
+		// Parse existing members from response
+		var existingMembers GroupMembers
+		if err := json.Unmarshal(henvMembers.Body, &existingMembers); err != nil {
+			return henv, fmt.Errorf("PatchGroups(): failed to unmarshal existing members for group %s: %w", group.Label, err)
+		}
+		// Compute missing members (configured but not existing)
+		missingMembers := make([]string, 0)
+		for _, id := range configuredMembers {
+			if !slices.Contains(missingMembers, id) {
+				missingMembers = append(missingMembers, id)
 			}
-			membersBody := GroupMembers{
-				Group: group.Label,
-				IDs:   members,
-			}
-			membersBodyBytes, err := json.Marshal(membersBody)
+		}
+		// Add only missing members via PostGroupMembers
+		if len(missingMembers) > 0 {
+			_, err = sc.PostGroupMembers(ctx, token, group.Label, missingMembers...)
 			if err != nil {
-				return henv, fmt.Errorf("PatchGroups(): failed to marshal group members: %w", err)
-			}
-			_, err = sc.PutData(ctx, membersPath, "", headers, membersBodyBytes)
-			if err != nil {
-				return henv, fmt.Errorf("PatchGroups(): failed to PUT members for group %s in SMD: %w", group.Label, err)
+				return henv, fmt.Errorf("PatchGroups(): failed to POST missing members for group %s in SMD: %w", group.Label, err)
 			}
 		}
 		return henv, nil
