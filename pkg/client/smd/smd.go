@@ -905,7 +905,7 @@ func (sc *SMDClient) PatchGroups(ctx context.Context, groups []Group, token stri
 		// Compute missing members (configured but not existing)
 		missingMembers := make([]string, 0)
 		for _, id := range configuredMembers {
-			if !slices.Contains(missingMembers, id) {
+			if !slices.Contains(existingMembers.IDs, id) {
 				missingMembers = append(missingMembers, id)
 			}
 		}
